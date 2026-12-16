@@ -2,6 +2,10 @@
 
 A local university project where students teach one another, earn time credits and spend them with any partner. No external database or API keys are required.
 
+## Presentation shortcut
+
+After installing dependencies, run `npm run demo` and open http://127.0.0.1:5174 in normal and private windows. Each run creates a separate database in a new data/demo-* folder with the fictional accounts below and an accepted half-hour Guitar lesson that ended 30 minutes before initialization. It uses a separate session cookie and the same server rules. It never resets the main database. See [DEMO.md](DEMO.md) for exact balances and steps.
+
 ## Run locally
 
 Use Node.js 24 with npm. The node dependency also provides a project-local Node 24 binary for npm scripts. From the project root run
@@ -48,28 +52,34 @@ Prefix paths with /api. Send JSON objects for writes, including {} for actions. 
 | --- | --- |
 | POST /register | name, email, password (8–128 characters), signs in |
 | POST /login, POST /logout | email and password to log in, empty object to log out |
-| GET /me | Profile, email, units, held units, category options |
-| PUT /me | name, bio, teach and learn arrays of {name, category}, up to 12 each |
+| GET /me | Profile, revision, email, units, held units, category options |
+| PUT /me | current revision, name, bio, teach and learn arrays of {name, category}, up to 12 each |
 | GET /users?q=Guitar&category=Music | Other members ordered by match, then ID |
 | GET /users/:id | Public profile with feedback |
 | GET /threads | Conversation partners by latest activity |
 | GET /messages/:peer | Only messages between caller and peer |
 | POST /messages/:peer | body of 1–1500 trimmed characters |
-| GET /lessons | Caller's lessons with partner name and own rating |
+| GET /lessons | Caller's lessons with partner name, own rating, ends, deadline and canComplete |
 | POST /lessons | teacher ID, offered skill, future starts timestamp, units from 1 to 8 |
 | POST /lessons/:id/:action | accept, reject, cancel or complete |
 | POST /lessons/:id/review | Integer stars 1–5 and feedback of 1–600 trimmed characters |
 
 ## Matching and accounting
 
-Search checks a literal substring of names and either skill list. Category independently filters what a partner teaches. For each direction divide the number of wanted skills offered by the other person by total wanted skills. Empty lists contribute zero. Skill names are trimmed, whitespace collapsed and compared case-insensitively. Round 50 times the sum of both fractions. A partner covering half your goals while you cover all of theirs scores 75%. Categories do not change this score.
+Search compares normalized substrings of names and either skill list. A deterministic SQLite function uses Unicode NFKD normalization, lowercase, combining mark removal and dotless ı → i for both query and data. For example, ISIK finds Işık and baglama finds Bağlama. Display spelling stays intact. This broadens discovery and can conflate distinct names. Matching still uses the original case-insensitive skill names. Category independently filters what a partner teaches. For each direction divide the number of wanted skills offered by the other person by total wanted skills. Empty lists contribute zero. Skill names are trimmed, whitespace collapsed and compared case-insensitively. Round 50 times the sum of both fractions. A partner covering half your goals while you cover all of theirs scores 75%. Categories do not change this score.
 
-Each member starts with four half-hour units (2 credits). A request reserves its cost by counting pending and accepted units against availability. One hour costs one credit. Teachers accept or reject pending requests. Learners may cancel pending requests and either party may cancel an accepted lesson before either confirms. Rejection or cancellation releases the reservation. Both parties attest that the lesson took place. The second confirmation inserts a unique transfer, conditionally debits the learner, credits the teacher and closes the lesson in one BEGIN IMMEDIATE transaction. Any failure rolls back. The same write lock serializes reservation checks. Only completed participants can each review once.
+Each member starts with four half-hour units (2 credits). A request reserves its cost by counting pending and accepted units against availability. One hour costs one credit. Teachers accept or reject pending requests. Learners may cancel pending requests and either party may cancel an accepted lesson before either confirms. Rejection or cancellation releases the reservation. An unanswered request expires at the scheduled start. Completion opens at the scheduled end (start plus duration). Both parties must attest within seven days of the end. After the first confirmation, manual cancellation is disabled. At the deadline an incomplete exchange becomes cancelled, releasing the reservation without payment or review eligibility. The server evaluates expiry on account and lesson access, including before settlement. No background worker is needed. The second confirmation inserts a unique transfer, conditionally debits the learner, credits the teacher and closes the lesson in one BEGIN IMMEDIATE transaction. Any failure rolls back. The same write lock serializes reservation checks. Only completed participants can each review once.
+
+## Synchronization and existing databases
+
+The account refreshes on navigation, focus, after mutations and approximately every 2.5 seconds while signed in. Booking and dashboard values use the same account snapshot. Timers may slow in inactive tabs. The API always checks current funds inside the reservation transaction.
+
+The first launch adds a revision number to existing users without replacing rows. Save the revision from GET /api/me with PUT /api/me. The server returns 409 for a missing or outdated revision. An open edited draft stays visible on conflict. Copy edits you need before choosing **Discard draft and reload**, then reapply them to the latest profile.
 
 ## Scope and limitations
 
-Local single-server teaching project. Plain HTTP is restricted to loopback. No password recovery, email verification, moderation or dispute resolution. Completion relies on mutual trust and can occur before the scheduled time. A single confirmation locks cancellation and credits until the other party confirms. Sessions expire after seven days. Inbox and lesson updates use polling. Lists are unpaginated, directory profiles use multiple queries and SQLite operations are synchronous. SQLite lower() search is mainly ASCII. Demo throttling is process-local and shared by localhost clients. No public hosting or load testing was performed.
+This is a local single-server project. HTTP binds to loopback. There is no verified email ownership, recovery flow, moderation or human dispute arbitration. The clock enforces timing. Attendance still depends on both participants. Expiry can leave a teacher unpaid if the partner never confirms. Inactive records are reconciled on access. Sessions expire after seven days. Lists are unpaginated and SQLite operations are synchronous. A process-local authentication limit is shared by localhost clients. No public hosting or load tests were performed.
 
-## Recorded verification
+## Verification
 
-Under project-local Node 24.24.0, npm test reported 7 passes and 0 failures (one parent and six subtests). npm run build succeeded with Vite 7.3.8. Two Lucide React module directives were ignored by the bundler. The Chrome workflow passed against both Vite development middleware and the production build, with a desktop learner at 1280 px and a mobile-width teacher at 375 px. It covered sign-in, reload, search, chat polling, booking, settlement, reviews, logout, registration and profile persistence. See [progress and fixes](PROGRESS.md).
+The final run passed 17 Node tests (one parent and 16 subtests), with zero failures. Production and development Chrome each passed one workflow with 35 width checks. The production build succeeded with two non-blocking Lucide warnings. A clean npm ci installation was verified in an isolated copy. See [FINAL_AUDIT.md](FINAL_AUDIT.md) for results and coverage limits. The integration suite covers schema upgrade, authentication controls, profile conflicts, search, messaging, reservations, elapsed time, abandoned confirmations, atomic settlement and reviews. The Chrome suite uses separate accounts and tabs, tests remote updates and checks widths and basic accessibility. Only isolated test databases have lesson timestamps adjusted to simulate elapsed time. The server has no early-completion override.

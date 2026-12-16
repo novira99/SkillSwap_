@@ -1,9 +1,20 @@
 import { DatabaseSync } from "node:sqlite";
-import { mkdirSync } from "node:fs";
+import { mkdirSync, mkdtempSync } from "node:fs";
 mkdirSync("data", { recursive: true });
-export const db = new DatabaseSync(
-  process.env.SKILLSWAP_DB || "data/skills.db",
-);
+// The presentation always gets its own new database, even when a DB override exists.
+export const databasePath = process.argv.includes("--demo")
+  ? mkdtempSync("data/demo-") + "/skills.db"
+  : process.env.SKILLSWAP_DB || "data/skills.db";
+export const db = new DatabaseSync(databasePath);
+
+export function searchKey(text) {
+  return text
+    .normalize("NFKD")
+    .toLowerCase()
+    .replace(/\p{M}/gu, "")
+    .replaceAll("ı", "i");
+}
+db.function("search_key", { deterministic: true }, searchKey);
 db.exec(`
 PRAGMA foreign_keys=ON;
 PRAGMA journal_mode=WAL;
@@ -50,4 +61,11 @@ export function transaction(fn) {
     db.exec("ROLLBACK");
     throw error;
   }
+}
+
+// Additive migration preserves all existing profiles.
+if (
+  !all("PRAGMA table_info(users)").some((column) => column.name === "revision")
+) {
+  db.exec("ALTER TABLE users ADD COLUMN revision INTEGER NOT NULL DEFAULT 0");
 }

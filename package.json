@@ -3,6 +3,7 @@
   "private": true,
   "type": "module",
   "scripts": {
+    "demo": "node server.js --demo",
     "dev": "node server.js",
     "build": "vite build",
     "test": "node --test tests/api.js",

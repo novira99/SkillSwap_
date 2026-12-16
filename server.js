@@ -1,9 +1,15 @@
+import { createServer } from "node:http";
 import express from "express";
 import { randomBytes, createHash, scrypt, timingSafeEqual } from "node:crypto";
 import { promisify } from "node:util";
-import { one, all, run, transaction } from "./db.js";
+import { one, all, run, transaction, searchKey, databasePath } from "./db.js";
 const app = express(),
   api = express.Router();
+const demo = process.argv.includes("--demo");
+const cookieName = demo ? "skillswap_demo" : "sid";
+const cookiePattern = new RegExp(
+  "(?:^|; *)" + cookieName + "=([a-f0-9]{64})(?:;|$)",
+);
 app.disable("x-powered-by");
 app.use((req, res, next) => {
   if (!["127.0.0.1", "localhost"].includes(req.hostname))
@@ -44,10 +50,7 @@ api.use(
         "Invalid origin or content type",
         403,
       );
-    req.token = digest(
-      req.headers.cookie?.match(/(?:^|; *)sid=([a-f0-9]{64})(?:;|$)/)?.[1] ||
-        "",
-    );
+    req.token = digest(req.headers.cookie?.match(cookiePattern)?.[1] || "");
     req.uid = one(
       "SELECT user FROM sessions WHERE token=? AND expires>?",
       req.token,
@@ -97,9 +100,10 @@ function profile(user) {
   };
 }
 function me(user) {
+  releaseExpired(Date.now());
   return {
     ...profile(user),
-    ...one("SELECT email,units FROM users WHERE id=?", user),
+    ...one("SELECT email,units,revision FROM users WHERE id=?", user),
     held: one(
       "SELECT coalesce(sum(units),0) n FROM lessons WHERE learner=? AND status IN ('pending','accepted')",
       user,
@@ -180,7 +184,7 @@ api.post(["/register", "/login"], async (req, res) => {
     Date.now() + ttl,
   );
   res
-    .cookie("sid", sid, {
+    .cookie(cookieName, sid, {
       httpOnly: true,
       sameSite: "strict",
       secure: req.secure,
@@ -190,21 +194,37 @@ api.post(["/register", "/login"], async (req, res) => {
 });
 api.use((req, res, next) => {
   check(req.uid, "Sign in to continue", 401);
+
   next();
 });
 api.post("/logout", (req, res) => {
   run("DELETE FROM sessions WHERE token=?", req.token);
-  res.clearCookie("sid").json({});
+  res.clearCookie(cookieName).json({});
 });
 api.get("/me", (req, res) => res.json(me(req.uid)));
 api.put("/me", (req, res) => {
-  const { name, bio, teach, learn } = req.body;
+  const { name, bio, teach, learn, revision } = req.body;
+  check(
+    req.body.id === undefined || req.body.id === req.uid,
+    "Account changed. Reload before saving.",
+    409,
+  );
+  check(
+    Number.isSafeInteger(revision),
+    "Reload your profile before saving",
+    409,
+  );
   transaction(() => {
-    run(
-      "UPDATE users SET name=?,bio=? WHERE id=?",
-      clean(name, 60),
-      clean(bio, 600, 0),
-      req.uid,
+    check(
+      run(
+        "UPDATE users SET name=?,bio=?,revision=revision+1 WHERE id=? AND revision=?",
+        clean(name, 60),
+        clean(bio, 600, 0),
+        req.uid,
+        revision,
+      ).changes,
+      "Profile changed elsewhere. Reload the latest version before saving.",
+      409,
     );
     saveSkills(req.uid, "teach", teach);
     saveSkills(req.uid, "learn", learn);
@@ -220,13 +240,13 @@ function coverage(wants, offers) {
     : 0;
 }
 api.get("/users", (req, res) => {
-  const q = clean(req.query.q ?? "", 60, 0).toLowerCase(),
+  const q = searchKey(clean(req.query.q ?? "", 60, 0)),
     category = clean(req.query.category ?? "", 40, 0);
   const mine = profile(req.uid);
   const people = all(
     `SELECT id FROM users u WHERE id<>?
- AND (?='' OR instr(lower(u.name),?) OR EXISTS
- (SELECT 1 FROM skills WHERE user=u.id AND instr(lower(name),?)))
+ AND (?='' OR instr(search_key(u.name),?) OR EXISTS
+ (SELECT 1 FROM skills WHERE user=u.id AND instr(search_key(name),?)))
  AND (?='' OR EXISTS(SELECT 1 FROM skills WHERE user=u.id AND kind='teach' AND category=?))`,
     req.uid,
     q,
@@ -287,7 +307,28 @@ api.post("/messages/:peer", (req, res) => {
   );
   res.status(201).json({});
 });
+const HALF_HOUR = 30 * 60 * 1000;
+const GRACE = 7 * 24 * 60 * 60 * 1000;
+function timing(lesson) {
+  const ends = lesson.starts + lesson.units * HALF_HOUR;
+  return { ends, deadline: ends + GRACE };
+}
+// Lazy cleanup also runs inside write transactions to cover competing requests.
+// Expiry can release a reservation, never authorize a transfer.
+function releaseExpired(now) {
+  run(
+    `UPDATE lessons SET status='cancelled'
+       WHERE (status='pending' AND starts<=?)
+          OR (status='accepted' AND starts+units*?+?<=?)`,
+    now,
+    HALF_HOUR,
+    GRACE,
+    now,
+  );
+}
 api.get("/lessons", (req, res) => {
+  const now = Date.now();
+  releaseExpired(now);
   res.json(
     all(
       `SELECT l.*,u.name,r.stars FROM lessons l JOIN users u
@@ -298,7 +339,11 @@ api.get("/lessons", (req, res) => {
       req.uid,
       req.uid,
       req.uid,
-    ),
+    ).map((lesson) => ({
+      ...lesson,
+      ...timing(lesson),
+      canComplete: lesson.status === "accepted" && now >= timing(lesson).ends,
+    })),
   );
 });
 api.post("/lessons", (req, res) => {
@@ -307,7 +352,7 @@ api.post("/lessons", (req, res) => {
   check(
     Number.isInteger(starts) &&
       starts > Date.now() &&
-      starts < 8640000000000000,
+      starts < 8640000000000000 - GRACE - 8 * HALF_HOUR,
     "Choose a future date",
   );
   check(
@@ -323,6 +368,8 @@ api.post("/lessons", (req, res) => {
       ),
       "Skill unavailable",
     );
+    const now = Date.now();
+    check(starts > now, "Choose a future time");
     const account = me(req.uid);
     check(
       account.units - account.held >= units,
@@ -352,8 +399,12 @@ function lessonFor(req) {
 }
 api.post("/lessons/:id/:action", (req, res, next) => {
   const { action } = req.params;
+  // Persist already-due releases even if a late action is rejected and rolls back.
+  releaseExpired(Date.now());
   if (action === "review") return next();
   transaction(() => {
+    const now = Date.now();
+    releaseExpired(now);
     const l = lessonFor(req),
       teaching = l.teacher === req.uid;
     check(
@@ -380,6 +431,7 @@ api.post("/lessons/:id/:action", (req, res, next) => {
       run("UPDATE lessons SET status='cancelled' WHERE id=?", l.id);
     } else {
       check(action === "complete");
+      check(now >= timing(l).ends, "The scheduled lesson has not ended", 409);
       const field = teaching ? "teacherDone" : "learnerDone";
       check(
         l.status === "accepted" && !l[field],
@@ -435,15 +487,13 @@ api.post("/lessons/:id/review", (req, res) => {
 api.use((req, res) => res.status(404).json({ error: "Unknown endpoint" }));
 api.use((error, req, res, next) => {
   if (!error.status) console.error(error);
-  res
-    .status(error.status || 500)
-    .json({
-      error: error.type
-        ? "Invalid request body"
-        : error.status
-          ? error.message
-          : "Server error",
-    });
+  res.status(error.status || 500).json({
+    error: error.type
+      ? "Invalid request body"
+      : error.status
+        ? error.message
+        : "Server error",
+  });
 });
 async function seed() {
   const names =
@@ -501,16 +551,37 @@ async function seed() {
 }
 if (process.argv.includes("--seed")) await seed();
 else {
-  if (process.argv.includes("--production")) app.use(express.static("dist"));
-  else
-    app.use(
-      (
-        await (
-          await import("vite")
-        ).createServer({ server: { middlewareMode: true } })
-      ).middlewares,
+  if (demo) {
+    await seed();
+    const learner = one(
+      "SELECT id FROM users WHERE email=?",
+      "maya@demo.test",
+    ).id;
+    const teacher = one(
+      "SELECT id FROM users WHERE email=?",
+      "leo@demo.test",
+    ).id;
+    run(
+      "INSERT INTO lessons(learner,teacher,skill,starts,units,status) VALUES(?,?,?,?,1,'accepted')",
+      learner,
+      teacher,
+      "Guitar",
+      Date.now() - 2 * HALF_HOUR,
     );
-  const server = app.listen(Number(process.env.PORT || 5173), "127.0.0.1", () =>
-    console.log("http://127.0.0.1:" + server.address().port),
+    console.log("Fictional demo database", databasePath);
+  }
+  const server = createServer(app);
+  if (process.argv.includes("--production")) app.use(express.static("dist"));
+  else {
+    const vite = await import("vite");
+    const dev = await vite.createServer({
+      server: { middlewareMode: true, hmr: { server } },
+    });
+    app.use(dev.middlewares);
+  }
+  server.listen(
+    Number(process.env.PORT || (demo ? 5174 : 5173)),
+    "127.0.0.1",
+    () => console.log("http://127.0.0.1:" + server.address().port),
   );
 }

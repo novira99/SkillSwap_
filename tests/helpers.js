@@ -45,3 +45,17 @@ export function query(sql) {
     db.close();
   }
 }
+
+// Move only an isolated test fixture through time. The server always uses its real clock.
+export function setStart(id, starts) {
+  const db = new DatabaseSync(env.SKILLSWAP_DB);
+  try {
+    if (
+      !db.prepare("UPDATE lessons SET starts=? WHERE id=?").run(starts, id)
+        .changes
+    )
+      throw Error("Missing test lesson");
+  } finally {
+    db.close();
+  }
+}

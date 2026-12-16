@@ -86,15 +86,6 @@ function App() {
       go(target);
       show("");
       window.scrollTo(0, 0);
-      if (["#Dashboard", "#Profile"].includes(target)) {
-        api("me")
-          .then((data) => {
-            if (location.hash === target) set(data);
-          })
-          .catch((e) => {
-            if (e.message !== "Sign in to continue") show(e.message);
-          });
-      }
     };
     const expired = () => set(null);
     window.addEventListener("hashchange", change);
@@ -106,6 +97,32 @@ function App() {
         if (e.message !== "Sign in to continue") show(e.message);
       });
   }, []);
+  // Refresh account snapshots independently from lesson lists, even on open forms.
+  useEffect(() => {
+    if (!user || busy) return;
+    let active = true,
+      running = false;
+    async function refresh() {
+      if (running) return;
+      running = true;
+      try {
+        const latest = await api("me");
+        if (active) set(latest);
+      } catch (e) {
+        if (active) show(e.message);
+      } finally {
+        running = false;
+      }
+    }
+    refresh();
+    const timer = setInterval(refresh, 2500);
+    window.addEventListener("focus", refresh);
+    return () => {
+      active = false;
+      clearInterval(timer);
+      window.removeEventListener("focus", refresh);
+    };
+  }, [route, user?.id, busy]);
   async function act(fn, message) {
     if (busy) return;
     wait(true);
@@ -148,6 +165,9 @@ function App() {
                   <a
                     key={label}
                     href={"#" + label}
+                    aria-current={
+                      (page || "Dashboard") === label ? "page" : undefined
+                    }
                     className={(page || "Dashboard") === label ? "active" : ""}
                   >
                     <Icon />
@@ -181,13 +201,15 @@ function App() {
         </div>
       </header>
       {notice && (
-        <button role="status" className="toast" onClick={() => show("")}>
-          {notice} ×
-        </button>
+        <div role="status">
+          <button className="toast" onClick={() => show("")}>
+            {notice} ×
+          </button>
+        </div>
       )}
       <main>
         {user ? (
-          <Page key={route} {...props} />
+          <Page key={user.id + route} {...props} />
         ) : page === "register" || page ? (
           <Auth key={page} register={page === "register"} {...props} />
         ) : (
@@ -358,7 +380,13 @@ function Dashboard({ user }) {
 }
 function Profile({ user, set, act, busy }) {
   const [draft, edit] = useState(user);
+  const [dirty, markDirty] = useState(false);
+  const conflict = dirty && user.revision !== draft.revision;
+  useEffect(() => {
+    if (!dirty) edit(user);
+  }, [user, dirty]);
   function update(key, value) {
+    markDirty(true);
     edit({ ...draft, [key]: value });
   }
   return (
@@ -369,8 +397,13 @@ function Profile({ user, set, act, busy }) {
         onSubmit={(e) => {
           e.preventDefault();
           act(async () => {
-            const { name, bio, teach, learn } = draft;
-            const saved = await api("me", { name, bio, teach, learn }, "PUT");
+            const { id, name, bio, teach, learn, revision } = draft;
+            const saved = await api(
+              "me",
+              { id, name, bio, teach, learn, revision },
+              "PUT",
+            );
+            markDirty(false);
             edit(saved);
             set(saved);
           }, "Profile saved");
@@ -427,7 +460,9 @@ function Profile({ user, set, act, busy }) {
                   <button
                     type="button"
                     className="plain"
-                    aria-label="Remove skill"
+                    aria-label={
+                      "Remove " + k + " skill " + (skill.name || i + 1)
+                    }
                     onClick={() =>
                       update(
                         k,
@@ -455,7 +490,23 @@ function Profile({ user, set, act, busy }) {
             </button>
           </section>
         ))}
-        <button disabled={busy}>Save profile</button>
+        {conflict && (
+          <div role="alert">
+            Your profile changed elsewhere. Copy any edits you want to keep
+            before reloading.{" "}
+            <button
+              type="button"
+              className="soft"
+              onClick={() => {
+                edit(user);
+                markDirty(false);
+              }}
+            >
+              Discard draft and reload
+            </button>
+          </div>
+        )}
+        <button disabled={busy || conflict}>Save profile</button>
       </form>
       <Reviews person={user} />
     </>
@@ -470,6 +521,7 @@ function Discover({ user }) {
       <div className="row filters">
         <input
           type="search"
+          aria-label="Search by skill or name"
           placeholder="Search by skill or name"
           maxLength="60"
           value={q}
@@ -571,7 +623,7 @@ function Chat({ peer, user, act, busy }) {
   return (
     <article>
       <a href={"#Member/" + peer}>{thread.name} · View profile →</a>
-      <div ref={box} className="chat">
+      <div ref={box} role="log" aria-label="Conversation" className="chat">
         {!thread.items.length && <p>Start your conversation here.</p>}
         {thread.items.map((m) => (
           <div
@@ -600,6 +652,7 @@ function Chat({ peer, user, act, busy }) {
           required
           maxLength="1500"
           disabled={busy}
+          aria-label="Write a message"
           placeholder="Write a message"
           value={body}
           onChange={(e) => type(e.target.value)}
@@ -654,7 +707,7 @@ function Request({ person, user, act, busy, reload }) {
           ))}
         </select>
       </label>
-      <p>
+      <p aria-live="polite">
         {(user.units - user.held) / 2} credits available. Requests reserve
         credits until closed.
       </p>
@@ -719,7 +772,17 @@ function Exchanges(props) {
                   <a href={"#Messages/" + (teaching ? l.learner : l.teacher)}>
                     Message →
                   </a>
+                  {pending && (
+                    <p>Unanswered requests expire at the start time.</p>
+                  )}
                   {accepted && (
+                    <p>
+                      Completion opens {new Date(l.ends).toLocaleString()}. Both
+                      must confirm by {new Date(l.deadline).toLocaleString()} or
+                      the reservation is released without payment.
+                    </p>
+                  )}
+                  {accepted && l.canComplete && (
                     <p>
                       {confirmed
                         ? "Waiting for partner confirmation"
@@ -738,7 +801,10 @@ function Exchanges(props) {
                     {((pending && !teaching) ||
                       (accepted && !l.teacherDone && !l.learnerDone)) &&
                       button("cancel")}
-                    {accepted && !confirmed && button("complete")}
+                    {accepted &&
+                      l.canComplete &&
+                      !confirmed &&
+                      button("complete")}
                   </div>
                   {l.status === "completed" &&
                     (l.stars ? (
@@ -782,6 +848,7 @@ function Review({ perform, busy }) {
         name="feedback"
         required
         maxLength="600"
+        aria-label="Share feedback"
         placeholder="Share feedback"
       />
       <button disabled={busy}>Post review</button>

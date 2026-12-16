@@ -1,6 +1,6 @@
 import { chromium } from "playwright-core";
 import assert from "node:assert/strict";
-import { start, seed, cleanup, folder } from "./helpers.js";
+import { start, seed, cleanup, folder, setStart } from "./helpers.js";
 import { resolve } from "node:path";
 let browser;
 const errors = [];
@@ -13,6 +13,29 @@ async function layout(p) {
     p.url(),
   );
 }
+let layouts = 0;
+async function inspectPage(p) {
+  const original = p.viewportSize();
+  for (const width of [320, 375, 768, 961, 1280]) {
+    await p.setViewportSize({ width, height: 850 });
+    await layout(p);
+    layouts++;
+  }
+  await p.setViewportSize(original);
+  assert.equal(await p.locator("main").count(), 1);
+  assert.equal(await p.locator("html").getAttribute("lang"), "en");
+  const unnamed = await p.evaluate(() =>
+    Array.from(document.querySelectorAll("input,textarea,select,button,a"))
+      .filter(
+        (el) =>
+          !el.getAttribute("aria-label") &&
+          !el.labels?.length &&
+          !el.innerText.trim(),
+      )
+      .map((el) => el.outerHTML),
+  );
+  assert.deepEqual(unnamed, []);
+}
 try {
   await seed();
   const url = await start();
@@ -22,10 +45,13 @@ try {
     args: ["--disable-background-networking"],
   });
   async function page(width) {
-    const p = await browser.newPage({ viewport: { width, height: 850 } });
-    p.setDefaultTimeout(9000);
-    p.on("pageerror", (e) => errors.push(e.message));
-    await p.route("**/*", (r) =>
+    const context = await browser.newContext({
+      viewport: { width, height: 850 },
+    });
+    context.setDefaultTimeout(15000);
+    context.on("page", (p) => p.on("pageerror", (e) => errors.push(e.message)));
+    const p = await context.newPage();
+    await context.route("**/*", (r) =>
       r.request().url().startsWith(url) ? r.continue() : r.abort(),
     );
     await p.goto(url);
@@ -43,14 +69,19 @@ try {
   }
   const a = await page(1280),
     b = await page(375);
+  await inspectPage(a);
+  await a.keyboard.press("Tab");
+  assert.equal(await a.evaluate(() => document.activeElement.tagName), "A");
   await login(a, "maya");
   await login(b, "leo");
   await a.reload();
   await visible(a, "Hello, Maya");
+  await inspectPage(a);
   await click(a, "Discover");
   await a.getByPlaceholder("Search by skill or name").fill("Leo Park");
   await a.getByLabel("Teaching category").selectOption("Music");
   await visible(a, "100% match");
+  await inspectPage(a);
   await click(a, "View profile →");
   await click(a, "Message");
   await b.goto(url + "/#Messages/1");
@@ -58,17 +89,53 @@ try {
   await a.getByPlaceholder("Write a message").fill("Ready for guitar?");
   await a.getByLabel("Send").click();
   await visible(b, "Ready for guitar?");
-  await layout(b);
+  await inspectPage(b);
   await a.getByText("Leo Park · View profile").click();
-  await a.locator("[name=starts]").fill("2039-05-01T10:30");
-  await click(a, "Send request");
-  await visible(a, "PENDING");
+  await visible(a, "Request a lesson");
+  await inspectPage(a);
+  const booking = await a.context().newPage();
+  booking.setDefaultTimeout(12000);
+  await booking.goto(url + "/#Member/2");
+  await visible(booking, "2 credits available");
+  const future = new Date(Date.now() + 86400000);
+  const date = new Date(future.getTime() - future.getTimezoneOffset() * 60000)
+    .toISOString()
+    .slice(0, 16);
+  async function request() {
+    await a.goto(url + "/#Member/2");
+    await a.locator("[name=starts]").fill(date);
+    await click(a, "Send request");
+    await visible(a, "PENDING");
+    await visible(booking, "1.5 credits available");
+  }
+  await request();
   await click(b, "Exchanges");
+  await click(b, "reject");
+  await visible(booking, "2 credits available");
+  await visible(a, "REJECTED");
+  await a.goto(url + "/#Member/2");
+  await visible(a, "2 credits available");
+  await request();
   await click(b, "accept");
-  await layout(b);
+  await visible(b, "Completion opens");
+  assert.equal(await b.getByText("complete", { exact: true }).count(), 0);
+  await click(b, "cancel");
+  await visible(booking, "2 credits available");
+  await request();
+  await click(b, "accept");
+  await visible(b, "Completion opens");
+  await inspectPage(b);
+  setStart(3, Date.now() - 3600000);
+  const dash = await b.context().newPage();
+  await dash.goto(url + "/#Dashboard");
+  await visible(dash, "2 credits");
   await click(b, "complete");
   await visible(b, "Waiting for partner");
   await click(a, "complete");
+  await visible(dash, "2.5 credits");
+  await visible(booking, "1.5 credits available");
+  await dash.close();
+  await booking.close();
   await a.locator("[name=stars]").selectOption("5");
   await a.getByPlaceholder("Share feedback").fill("Wonderful lesson");
   await click(a, "Post review");
@@ -86,11 +153,40 @@ try {
   await a.getByLabel("Password").fill("TestPassword123");
   await click(a, "Register");
   await click(a, "Add teaching skill");
-  await a.getByLabel("teach skill").fill("CSS");
+  await a.getByLabel("teach skill", { exact: true }).fill("CSS");
+  await click(a, "Add learning skill");
+  await a.getByLabel("learn skill", { exact: true }).fill("Türkçe");
+  await a.getByLabel("learn category").selectOption("Languages");
   await click(a, "Save profile");
   await visible(a, "Profile saved");
   await a.reload();
-  assert.equal(await a.getByLabel("teach skill").inputValue(), "CSS");
+  assert.equal(
+    await a.getByLabel("teach skill", { exact: true }).inputValue(),
+    "CSS",
+  );
+  assert.equal(
+    await a.getByLabel("learn skill", { exact: true }).inputValue(),
+    "Türkçe",
+  );
+  await inspectPage(a);
+  await a.getByLabel("About me").fill("Keep my draft");
+  const newer = await (await a.request.get(url + "/api/me")).json();
+  assert.ok(
+    (
+      await a.request.put(url + "/api/me", {
+        data: { ...newer, bio: "Changed elsewhere" },
+      })
+    ).ok(),
+  );
+  await visible(a, "Your profile changed elsewhere");
+  assert.equal(await a.getByLabel("About me").inputValue(), "Keep my draft");
+  assert.ok(await a.getByText("Save profile").isDisabled());
+  await click(a, "Discard draft and reload");
+  assert.equal(
+    await a.getByLabel("About me").inputValue(),
+    "Changed elsewhere",
+  );
+  console.log(layouts, "width checks passed, labels and landmarks checked");
   assert.deepEqual(errors, []);
   console.log("Browser workflow passed at 1280 and 375 pixels");
 } finally {
