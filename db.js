@@ -1,0 +1,53 @@
+import { DatabaseSync } from "node:sqlite";
+import { mkdirSync } from "node:fs";
+mkdirSync("data", { recursive: true });
+export const db = new DatabaseSync(
+  process.env.SKILLSWAP_DB || "data/skills.db",
+);
+db.exec(`
+PRAGMA foreign_keys=ON;
+PRAGMA journal_mode=WAL;
+PRAGMA busy_timeout=5000;
+CREATE TABLE IF NOT EXISTS users(
+ id INTEGER PRIMARY KEY,name TEXT NOT NULL,email TEXT UNIQUE NOT NULL,password TEXT NOT NULL,
+ bio TEXT DEFAULT '',units INTEGER NOT NULL DEFAULT 4 CHECK(units>=0)) STRICT;
+CREATE TABLE IF NOT EXISTS sessions(
+ token TEXT PRIMARY KEY,user INTEGER REFERENCES users ON DELETE CASCADE,expires INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS expiry ON sessions(expires);
+CREATE TABLE IF NOT EXISTS skills(
+ user INTEGER REFERENCES users ON DELETE CASCADE,kind TEXT CHECK(kind IN ('teach','learn')),
+ name TEXT COLLATE NOCASE,category TEXT,PRIMARY KEY(user,kind,name));
+CREATE INDEX IF NOT EXISTS topics ON skills(category,name);
+CREATE TABLE IF NOT EXISTS messages(
+ id INTEGER PRIMARY KEY,sender INTEGER REFERENCES users,recipient INTEGER REFERENCES users,
+ body TEXT NOT NULL,created INTEGER NOT NULL,CHECK(sender<>recipient));
+CREATE INDEX IF NOT EXISTS threads ON messages(sender,recipient,id);
+CREATE INDEX IF NOT EXISTS inbox ON messages(recipient,id);
+CREATE TABLE IF NOT EXISTS lessons(
+ id INTEGER PRIMARY KEY,learner INTEGER REFERENCES users,teacher INTEGER REFERENCES users,
+ skill TEXT NOT NULL,starts INTEGER NOT NULL,units INTEGER NOT NULL CHECK(units BETWEEN 1 AND 8),
+ status TEXT DEFAULT 'pending' CHECK(status IN ('pending','accepted','rejected','cancelled','completed')),
+ learnerDone INTEGER DEFAULT 0,teacherDone INTEGER DEFAULT 0,CHECK(teacher<>learner)) STRICT;
+CREATE INDEX IF NOT EXISTS outgoing ON lessons(learner,status);
+CREATE INDEX IF NOT EXISTS incoming ON lessons(teacher,status);
+CREATE TABLE IF NOT EXISTS transfers(
+ lesson INTEGER PRIMARY KEY REFERENCES lessons,created INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS reviews(
+ lesson INTEGER REFERENCES lessons,reviewer INTEGER REFERENCES users,target INTEGER REFERENCES users,
+ stars INTEGER CHECK(stars BETWEEN 1 AND 5),feedback TEXT NOT NULL,PRIMARY KEY(lesson,reviewer));
+CREATE INDEX IF NOT EXISTS ratings ON reviews(target);
+`);
+export const one = (sql, ...args) => db.prepare(sql).get(...args);
+export const all = (sql, ...args) => db.prepare(sql).all(...args);
+export const run = (sql, ...args) => db.prepare(sql).run(...args);
+export function transaction(fn) {
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    const result = fn();
+    db.exec("COMMIT");
+    return result;
+  } catch (error) {
+    db.exec("ROLLBACK");
+    throw error;
+  }
+}

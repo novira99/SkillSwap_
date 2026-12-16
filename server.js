@@ -1,0 +1,516 @@
+import express from "express";
+import { randomBytes, createHash, scrypt, timingSafeEqual } from "node:crypto";
+import { promisify } from "node:util";
+import { one, all, run, transaction } from "./db.js";
+const app = express(),
+  api = express.Router();
+app.disable("x-powered-by");
+app.use((req, res, next) => {
+  if (!["127.0.0.1", "localhost"].includes(req.hostname))
+    return res.sendStatus(403);
+  next();
+});
+app.use("/api", api);
+function check(ok, message = "Invalid request", status = 400) {
+  if (!ok) throw Object.assign(new Error(message), { status });
+}
+function clean(value, max, min = 1) {
+  check(
+    typeof value === "string" &&
+      value.trim().length >= min &&
+      value.trim().length <= max,
+    "Check field lengths",
+  );
+  return value.trim();
+}
+function id(value) {
+  check(
+    /^[1-9]\d*$/.test(String(value)) && Number.isSafeInteger(Number(value)),
+  );
+  return Number(value);
+}
+const digest = (t) => createHash("sha256").update(t).digest("hex");
+api.use(
+  (req, res, next) => {
+    res.set({
+      "Cache-Control": "no-store",
+      "X-Content-Type-Options": "nosniff",
+    });
+    if (req.method !== "GET")
+      check(
+        req.is("application/json") &&
+          (!req.headers.origin ||
+            req.headers.origin === req.protocol + "://" + req.headers.host),
+        "Invalid origin or content type",
+        403,
+      );
+    req.token = digest(
+      req.headers.cookie?.match(/(?:^|; *)sid=([a-f0-9]{64})(?:;|$)/)?.[1] ||
+        "",
+    );
+    req.uid = one(
+      "SELECT user FROM sessions WHERE token=? AND expires>?",
+      req.token,
+      Date.now(),
+    )?.user;
+    next();
+  },
+  express.json({ limit: "16kb" }),
+);
+const derive = (password, salt) =>
+  promisify(scrypt)(password, salt, 64, {
+    N: 32768,
+    r: 8,
+    p: 3,
+    maxmem: 67108864,
+  });
+async function hash(password) {
+  const salt = randomBytes(16).toString("hex");
+  return salt + ":" + (await derive(password, salt)).toString("hex");
+}
+const categories = [
+  "Technology",
+  "Creative",
+  "Languages",
+  "Music",
+  "Lifestyle",
+  "Business",
+];
+function skills(user, kind) {
+  return all(
+    "SELECT name,category FROM skills WHERE user=? AND kind=? ORDER BY rowid",
+    user,
+    kind,
+  );
+}
+function profile(user) {
+  const person = one("SELECT id,name,bio FROM users WHERE id=?", user);
+  check(person, "Member not found", 404);
+  return {
+    ...person,
+    teach: skills(user, "teach"),
+    learn: skills(user, "learn"),
+    reviews: all(
+      "SELECT stars,feedback,name FROM reviews JOIN users ON reviewer=users.id WHERE target=? ORDER BY lesson DESC",
+      user,
+    ),
+  };
+}
+function me(user) {
+  return {
+    ...profile(user),
+    ...one("SELECT email,units FROM users WHERE id=?", user),
+    held: one(
+      "SELECT coalesce(sum(units),0) n FROM lessons WHERE learner=? AND status IN ('pending','accepted')",
+      user,
+    ).n,
+    categories,
+  };
+}
+function saveSkills(user, kind, list) {
+  check(Array.isArray(list) && list.length <= 12, "Maximum 12 skills per list");
+  run("DELETE FROM skills WHERE user=? AND kind=?", user, kind);
+  const seen = new Set();
+  for (const item of list) {
+    const name = clean(item?.name, 40).replace(/\s+/g, " ");
+    check(
+      categories.includes(item.category) && !seen.has(name.toLowerCase()),
+      "Choose a category and remove duplicate skills",
+    );
+    seen.add(name.toLowerCase());
+    run("INSERT INTO skills VALUES(?,?,?,?)", user, kind, name, item.category);
+  }
+}
+api.use((req, res, next) => {
+  if (req.method !== "GET")
+    check(req.body && typeof req.body === "object" && !Array.isArray(req.body));
+  next();
+});
+const attempts = new Map();
+api.post(["/register", "/login"], async (req, res) => {
+  const now = Date.now();
+  let entry = attempts.get(req.ip);
+  if (!entry || entry.until < now) {
+    entry = { until: now + 60000, count: 0 };
+    attempts.set(req.ip, entry);
+  }
+  check(++entry.count <= 30, "Try again in a minute", 429);
+  const email = clean(req.body?.email, 254).toLowerCase(),
+    password = req.body.password;
+  check(
+    /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) &&
+      typeof password === "string" &&
+      password.length >= 8 &&
+      password.length <= 128,
+    "Use a valid email and an 8–128 character password",
+  );
+  let user;
+  if (req.path === "/register") {
+    const name = clean(req.body.name, 60);
+    const result = run(
+      "INSERT INTO users(name,email,password) VALUES(?,?,?) ON CONFLICT(email) DO NOTHING",
+      name,
+      email,
+      await hash(password),
+    );
+    check(result.changes, "Email already registered", 409);
+    user = result.lastInsertRowid;
+  } else {
+    const row = one("SELECT id,password FROM users WHERE email=?", email);
+    const [salt, key] = (row?.password || "missing:").split(":");
+    const actual = await derive(password, salt);
+    check(
+      row && timingSafeEqual(actual, Buffer.from(key, "hex")),
+      "Incorrect email or password",
+      401,
+    );
+    user = row.id;
+  }
+  const sid = randomBytes(32).toString("hex"),
+    ttl = 604800000;
+  run(
+    "DELETE FROM sessions WHERE expires<=? OR token=?",
+    Date.now(),
+    req.token,
+  );
+  run(
+    "INSERT INTO sessions VALUES(?,?,?)",
+    digest(sid),
+    user,
+    Date.now() + ttl,
+  );
+  res
+    .cookie("sid", sid, {
+      httpOnly: true,
+      sameSite: "strict",
+      secure: req.secure,
+      maxAge: ttl,
+    })
+    .json(me(user));
+});
+api.use((req, res, next) => {
+  check(req.uid, "Sign in to continue", 401);
+  next();
+});
+api.post("/logout", (req, res) => {
+  run("DELETE FROM sessions WHERE token=?", req.token);
+  res.clearCookie("sid").json({});
+});
+api.get("/me", (req, res) => res.json(me(req.uid)));
+api.put("/me", (req, res) => {
+  const { name, bio, teach, learn } = req.body;
+  transaction(() => {
+    run(
+      "UPDATE users SET name=?,bio=? WHERE id=?",
+      clean(name, 60),
+      clean(bio, 600, 0),
+      req.uid,
+    );
+    saveSkills(req.uid, "teach", teach);
+    saveSkills(req.uid, "learn", learn);
+  });
+  res.json(me(req.uid));
+});
+api.get("/users/:id", (req, res) => res.json(profile(id(req.params.id))));
+function coverage(wants, offers) {
+  const available = new Set(offers.map((s) => s.name.toLowerCase()));
+  return wants.length
+    ? wants.filter((s) => available.has(s.name.toLowerCase())).length /
+        wants.length
+    : 0;
+}
+api.get("/users", (req, res) => {
+  const q = clean(req.query.q ?? "", 60, 0).toLowerCase(),
+    category = clean(req.query.category ?? "", 40, 0);
+  const mine = profile(req.uid);
+  const people = all(
+    `SELECT id FROM users u WHERE id<>?
+ AND (?='' OR instr(lower(u.name),?) OR EXISTS
+ (SELECT 1 FROM skills WHERE user=u.id AND instr(lower(name),?)))
+ AND (?='' OR EXISTS(SELECT 1 FROM skills WHERE user=u.id AND kind='teach' AND category=?))`,
+    req.uid,
+    q,
+    q,
+    q,
+    category,
+    category,
+  ).map(({ id }) => {
+    const p = profile(id);
+    return {
+      ...p,
+      match: Math.round(
+        50 * (coverage(mine.learn, p.teach) + coverage(p.learn, mine.teach)),
+      ),
+    };
+  });
+  res.json(people.sort((a, b) => b.match - a.match || a.id - b.id));
+});
+api.get("/threads", (req, res) => {
+  res.json(
+    all(
+      `SELECT u.id,u.name,max(m.id) latest FROM messages m JOIN users u
+ ON u.id=CASE WHEN sender=? THEN recipient ELSE sender END
+ WHERE sender=? OR recipient=? GROUP BY u.id ORDER BY latest DESC`,
+      req.uid,
+      req.uid,
+      req.uid,
+    ),
+  );
+});
+api.get("/messages/:peer", (req, res) => {
+  const peer = id(req.params.peer),
+    user = req.uid;
+  res.json({
+    name: profile(peer).name,
+    items: all(
+      `SELECT * FROM messages WHERE
+ (sender=? AND recipient=?) OR (sender=? AND recipient=?) ORDER BY id`,
+      user,
+      peer,
+      peer,
+      user,
+    ),
+  });
+});
+api.post("/messages/:peer", (req, res) => {
+  const peer = id(req.params.peer);
+  check(
+    peer !== req.uid && one("SELECT id FROM users WHERE id=?", peer),
+    "Invalid recipient",
+  );
+  run(
+    "INSERT INTO messages(sender,recipient,body,created) VALUES(?,?,?,?)",
+    req.uid,
+    peer,
+    clean(req.body.body, 1500),
+    Date.now(),
+  );
+  res.status(201).json({});
+});
+api.get("/lessons", (req, res) => {
+  res.json(
+    all(
+      `SELECT l.*,u.name,r.stars FROM lessons l JOIN users u
+ ON u.id=CASE WHEN learner=? THEN teacher ELSE learner END
+ LEFT JOIN reviews r ON r.lesson=l.id AND r.reviewer=?
+ WHERE learner=? OR teacher=? ORDER BY l.id DESC`,
+      req.uid,
+      req.uid,
+      req.uid,
+      req.uid,
+    ),
+  );
+});
+api.post("/lessons", (req, res) => {
+  const { teacher, skill, starts, units } = req.body;
+  check(Number.isSafeInteger(teacher) && teacher !== req.uid);
+  check(
+    Number.isInteger(starts) &&
+      starts > Date.now() &&
+      starts < 8640000000000000,
+    "Choose a future date",
+  );
+  check(
+    Number.isInteger(units) && units >= 1 && units <= 8,
+    "Choose 0.5 to 4 hours",
+  );
+  transaction(() => {
+    check(
+      one(
+        "SELECT 1 FROM skills WHERE user=? AND name=? AND kind='teach'",
+        teacher,
+        clean(skill, 40),
+      ),
+      "Skill unavailable",
+    );
+    const account = me(req.uid);
+    check(
+      account.units - account.held >= units,
+      "Insufficient available credits",
+      409,
+    );
+    run(
+      "INSERT INTO lessons(learner,teacher,skill,starts,units) VALUES(?,?,?,?,?)",
+      req.uid,
+      teacher,
+      skill,
+      starts,
+      units,
+    );
+  });
+  res.status(201).json({});
+});
+function lessonFor(req) {
+  const lesson = one(
+    "SELECT * FROM lessons WHERE id=? AND (learner=? OR teacher=?)",
+    id(req.params.id),
+    req.uid,
+    req.uid,
+  );
+  check(lesson, "Lesson not found", 404);
+  return lesson;
+}
+api.post("/lessons/:id/:action", (req, res, next) => {
+  const { action } = req.params;
+  if (action === "review") return next();
+  transaction(() => {
+    const l = lessonFor(req),
+      teaching = l.teacher === req.uid;
+    check(
+      ["pending", "accepted"].includes(l.status),
+      "Lesson already closed",
+      409,
+    );
+    if (action === "accept" || action === "reject") {
+      check(teaching, "Only the teacher can respond", 403);
+      check(l.status === "pending", "Already answered", 409);
+      run(
+        "UPDATE lessons SET status=? WHERE id=?",
+        action === "accept" ? "accepted" : "rejected",
+        l.id,
+      );
+    } else if (action === "cancel") {
+      check(
+        !l.learnerDone &&
+          !l.teacherDone &&
+          (!teaching || l.status === "accepted"),
+        "Cannot cancel this lesson",
+        409,
+      );
+      run("UPDATE lessons SET status='cancelled' WHERE id=?", l.id);
+    } else {
+      check(action === "complete");
+      const field = teaching ? "teacherDone" : "learnerDone";
+      check(
+        l.status === "accepted" && !l[field],
+        "Cannot confirm this lesson",
+        409,
+      );
+      run("UPDATE lessons SET " + field + "=1 WHERE id=?", l.id);
+      if (teaching ? l.learnerDone : l.teacherDone) {
+        run("INSERT INTO transfers VALUES(?,?)", l.id, Date.now());
+        check(
+          run(
+            "UPDATE users SET units=units-? WHERE id=? AND units>=?",
+            l.units,
+            l.learner,
+            l.units,
+          ).changes,
+          "Insufficient credits",
+          409,
+        );
+        run("UPDATE users SET units=units+? WHERE id=?", l.units, l.teacher);
+        run("UPDATE lessons SET status='completed' WHERE id=?", l.id);
+      }
+    }
+  });
+  res.json({});
+});
+api.post("/lessons/:id/review", (req, res) => {
+  const { stars, feedback } = req.body;
+  check(
+    Number.isInteger(stars) && stars >= 1 && stars <= 5,
+    "Choose 1 to 5 stars",
+  );
+  transaction(() => {
+    const l = lessonFor(req);
+    check(l.status === "completed", "Complete the lesson first", 409);
+    const target = req.uid === l.teacher ? l.learner : l.teacher;
+    check(
+      run(
+        "INSERT INTO reviews VALUES(?,?,?,?,?) ON CONFLICT DO NOTHING",
+        l.id,
+        req.uid,
+        target,
+        stars,
+        clean(feedback, 600),
+      ).changes,
+      "Already reviewed",
+      409,
+    );
+  });
+  res.status(201).json({});
+});
+
+api.use((req, res) => res.status(404).json({ error: "Unknown endpoint" }));
+api.use((error, req, res, next) => {
+  if (!error.status) console.error(error);
+  res
+    .status(error.status || 500)
+    .json({
+      error: error.type
+        ? "Invalid request body"
+        : error.status
+          ? error.message
+          : "Server error",
+    });
+});
+async function seed() {
+  const names =
+    "Maya Chen,Leo Park,Amira Reed,Noah Diaz,Isla Stone,Theo Bell,Leila Shah,Sam Vale,Aria Kim,Max Lin,Nora Ali,Eli Fox,Ada Lake,Luca West,Ivy Rose,Ezra Hall,Mia Ray,Omar Lane,Zoe Moon,Kai Young".split(
+      ",",
+    );
+  const topics = [
+    "Photography",
+    "Guitar",
+    "Spanish",
+    "Python",
+    "Yoga",
+    "Marketing",
+    "Illustration",
+    "Piano",
+    "French",
+    "Web design",
+    "Cooking",
+    "Accounting",
+    "Watercolor",
+    "Singing",
+    "English",
+    "JavaScript",
+    "Running",
+    "Public speaking",
+    "Pottery",
+    "Violin",
+  ];
+  const topic = (i) => ({
+    name: topics[i],
+    category: categories[[1, 3, 2, 0, 4, 5][i % 6]],
+  });
+  for (const [i, name] of names.entries()) {
+    const email = name.split(" ")[0].toLowerCase() + "@demo.test";
+    if (one("SELECT id FROM users WHERE email=?", email)) continue;
+    const password = await hash(
+      i < 2 ? "LearnTogether24!" : randomBytes(32).toString("hex"),
+    );
+    transaction(() => {
+      const user = run(
+        "INSERT INTO users(name,email,password,bio) VALUES(?,?,?,?)",
+        name,
+        email,
+        password,
+        "I teach " +
+          topics[i] +
+          " through hands-on practice. Looking for a partner to learn " +
+          topics[i ^ 1] +
+          ".",
+      ).lastInsertRowid;
+      saveSkills(user, "teach", [topic(i), topic((i + 6) % 20)]);
+      saveSkills(user, "learn", [topic(i ^ 1)]);
+    });
+  }
+}
+if (process.argv.includes("--seed")) await seed();
+else {
+  if (process.argv.includes("--production")) app.use(express.static("dist"));
+  else
+    app.use(
+      (
+        await (
+          await import("vite")
+        ).createServer({ server: { middlewareMode: true } })
+      ).middlewares,
+    );
+  const server = app.listen(Number(process.env.PORT || 5173), "127.0.0.1", () =>
+    console.log("http://127.0.0.1:" + server.address().port),
+  );
+}
