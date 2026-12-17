@@ -1,10 +1,27 @@
 import { DatabaseSync } from "node:sqlite";
-import { mkdirSync, mkdtempSync } from "node:fs";
-mkdirSync("data", { recursive: true });
+import { mkdirSync, mkdtempSync, realpathSync, existsSync } from "node:fs";
+import { dirname, resolve, sep } from "node:path";
+const demo = process.argv.includes("--demo");
+if (demo) mkdirSync("data", { recursive: true });
 // The presentation always gets its own new database, even when a DB override exists.
-export const databasePath = process.argv.includes("--demo")
+export const databasePath = demo
   ? mkdtempSync("data/demo-") + "/skills.db"
   : process.env.SKILLSWAP_DB || "data/skills.db";
+// Never place the database or WAL sidecars in a served or rebuilt directory.
+function checkLocation(path) {
+  for (const name of ["client", "dist", "node_modules"]) {
+    const root = resolve(name);
+    if (path === root || path.startsWith(root + sep))
+      throw Error("Unsafe SKILLSWAP_DB location");
+  }
+}
+if (databasePath !== ":memory:") {
+  checkLocation(resolve(databasePath));
+  const directory = dirname(databasePath);
+  mkdirSync(directory, { recursive: true, mode: 0o700 });
+  checkLocation(realpathSync(directory));
+  if (existsSync(databasePath)) checkLocation(realpathSync(databasePath));
+}
 export const db = new DatabaseSync(databasePath);
 
 export function searchKey(text) {
@@ -58,7 +75,7 @@ export function transaction(fn) {
     db.exec("COMMIT");
     return result;
   } catch (error) {
-    db.exec("ROLLBACK");
+    if (db.isTransaction) db.exec("ROLLBACK");
     throw error;
   }
 }

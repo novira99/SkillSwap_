@@ -4,7 +4,19 @@ import { mkdtempSync, rmSync, mkdirSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 mkdirSync("data", { recursive: true });
 export const folder = mkdtempSync("data/test-");
-const env = { ...process.env, SKILLSWAP_DB: folder + "/test.db", PORT: "0" };
+const env = {
+  ...process.env,
+  SKILLSWAP_DB: folder + "/storage/test.db",
+  PORT: "0",
+};
+// Local tests must not inherit deployment policy or persistent storage.
+for (const key of [
+  "HOST",
+  "ALLOWED_ORIGINS",
+  "SECURE_COOKIES",
+  "TRUSTED_PROXY_IP",
+])
+  delete env[key];
 let server;
 export async function seed() {
   const child = spawn(process.execPath, ["server.js", "--seed"], {
@@ -13,11 +25,11 @@ export async function seed() {
   });
   if ((await once(child, "exit"))[0]) throw Error("seed failed");
 }
-export async function start() {
+export async function start(settings = {}) {
   server = spawn(
     process.execPath,
     process.env.TEST_DEV ? ["server.js"] : ["server.js", "--production"],
-    { env, stdio: ["ignore", "pipe", "inherit"] },
+    { env: { ...env, ...settings }, stdio: ["ignore", "pipe", "inherit"] },
   );
   const line = await Promise.race([
     once(server.stdout, "data"),

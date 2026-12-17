@@ -1,28 +1,113 @@
+import { readConfig } from "./backend-config.js";
 import { createServer } from "node:http";
 import express from "express";
 import { randomBytes, createHash, scrypt, timingSafeEqual } from "node:crypto";
 import { promisify } from "node:util";
-import { one, all, run, transaction, searchKey, databasePath } from "./db.js";
+
 const app = express(),
   api = express.Router();
 const demo = process.argv.includes("--demo");
+const production = process.argv.includes("--production");
+const config = readConfig(process.env, { production, demo });
+const { one, all, run, transaction, searchKey, databasePath } =
+  await import("./db.js");
+const cookieOptions = {
+  httpOnly: true,
+  sameSite: "strict",
+  secure: config.secure,
+  path: "/",
+};
+if (config.proxy) app.set("trust proxy", config.proxy);
 const cookieName = demo ? "skillswap_demo" : "sid";
 const cookiePattern = new RegExp(
   "(?:^|; *)" + cookieName + "=([a-f0-9]{64})(?:;|$)",
 );
 app.disable("x-powered-by");
+const codes = {
+  400: "INVALID_REQUEST",
+  401: "UNAUTHENTICATED",
+  403: "FORBIDDEN",
+  404: "NOT_FOUND",
+  409: "CONFLICT",
+  413: "BODY_TOO_LARGE",
+  415: "UNSUPPORTED_MEDIA_TYPE",
+  429: "RATE_LIMITED",
+  500: "INTERNAL_ERROR",
+  503: "UNAVAILABLE",
+};
+function reject(res, status, error) {
+  return res.status(status).json({ error, code: codes[status] });
+}
+class ApiError extends Error {
+  constructor(message, status) {
+    super(message);
+    this.status = status;
+  }
+}
+function check(ok, message = "Invalid request", status = 400) {
+  if (!ok) throw new ApiError(message, status);
+}
+const hosts = new Set(
+  [...config.origins].map((origin) => new URL(origin).host),
+);
 app.use((req, res, next) => {
-  if (!["127.0.0.1", "localhost"].includes(req.hostname))
-    return res.sendStatus(403);
+  res.set({
+    "X-Content-Type-Options": "nosniff",
+    "X-Frame-Options": "DENY",
+    "Referrer-Policy": "same-origin",
+  });
+  const host = req.headers.host?.toLowerCase();
+  const local = ["127.0.0.1", "localhost", "[::1]"].some(
+    (name) =>
+      host === name + ":" + req.socket.localPort ||
+      (req.socket.localPort === 80 && host === name),
+  );
+  const health = req.path === "/api/health";
+  if (!(hosts.size ? hosts.has(host) : local) && !(health && local))
+    return reject(res, 403, "Host not allowed");
   next();
 });
 app.use("/api", api);
-function check(ok, message = "Invalid request", status = 400) {
-  if (!ok) throw Object.assign(new Error(message), { status });
-}
+api.use((req, res, next) => {
+  res.set("Cache-Control", "no-store");
+  res.vary("Origin");
+  const origin = req.headers.origin;
+  if (origin) {
+    check(
+      config.origins.size
+        ? config.origins.has(origin)
+        : origin === "http://" + req.headers.host,
+      "Origin not allowed",
+      403,
+    );
+    res.set({
+      "Access-Control-Allow-Origin": origin,
+      "Access-Control-Allow-Credentials": "true",
+    });
+  }
+  if (req.method === "OPTIONS") {
+    res.set({
+      "Access-Control-Allow-Methods": "GET, HEAD, PUT, POST",
+      "Access-Control-Allow-Headers": "Content-Type",
+    });
+    return res.sendStatus(204);
+  }
+  next();
+});
+// Readiness probe intentionally discloses no paths, record counts or session data.
+api.get("/health", (req, res) => {
+  try {
+    one("SELECT id FROM users LIMIT 1");
+    res.json({ status: "ok" });
+  } catch {
+    reject(res, 503, "Database unavailable");
+  }
+});
+const readOnly = (req) => ["GET", "HEAD"].includes(req.method);
 function clean(value, max, min = 1) {
   check(
     typeof value === "string" &&
+      !value.includes("\0") &&
       value.trim().length >= min &&
       value.trim().length <= max,
     "Check field lengths",
@@ -38,18 +123,8 @@ function id(value) {
 const digest = (t) => createHash("sha256").update(t).digest("hex");
 api.use(
   (req, res, next) => {
-    res.set({
-      "Cache-Control": "no-store",
-      "X-Content-Type-Options": "nosniff",
-    });
-    if (req.method !== "GET")
-      check(
-        req.is("application/json") &&
-          (!req.headers.origin ||
-            req.headers.origin === req.protocol + "://" + req.headers.host),
-        "Invalid origin or content type",
-        403,
-      );
+    if (!readOnly(req))
+      check(req.is("application/json"), "Expected application/json", 415);
     req.token = digest(req.headers.cookie?.match(cookiePattern)?.[1] || "");
     req.uid = one(
       "SELECT user FROM sessions WHERE token=? AND expires>?",
@@ -126,11 +201,16 @@ function saveSkills(user, kind, list) {
   }
 }
 api.use((req, res, next) => {
-  if (req.method !== "GET")
+  if (!readOnly(req))
     check(req.body && typeof req.body === "object" && !Array.isArray(req.body));
   next();
 });
 const attempts = new Map();
+setInterval(() => {
+  const now = Date.now();
+  for (const [ip, entry] of attempts)
+    if (entry.until <= now) attempts.delete(ip);
+}, 60000).unref();
 api.post(["/register", "/login"], async (req, res) => {
   const now = Date.now();
   let entry = attempts.get(req.ip);
@@ -138,7 +218,13 @@ api.post(["/register", "/login"], async (req, res) => {
     entry = { until: now + 60000, count: 0 };
     attempts.set(req.ip, entry);
   }
-  check(++entry.count <= 30, "Try again in a minute", 429);
+  if (++entry.count > 30) {
+    res.set(
+      "Retry-After",
+      String(Math.max(1, Math.ceil((entry.until - now) / 1000))),
+    );
+    throw new ApiError("Try again in a minute", 429);
+  }
   const email = clean(req.body?.email, 254).toLowerCase(),
     password = req.body.password;
   check(
@@ -148,17 +234,13 @@ api.post(["/register", "/login"], async (req, res) => {
       password.length <= 128,
     "Use a valid email and an 8–128 character password",
   );
-  let user;
-  if (req.path === "/register") {
-    const name = clean(req.body.name, 60);
-    const result = run(
-      "INSERT INTO users(name,email,password) VALUES(?,?,?) ON CONFLICT(email) DO NOTHING",
-      name,
-      email,
-      await hash(password),
-    );
-    check(result.changes, "Email already registered", 409);
-    user = result.lastInsertRowid;
+  // Do slow hashing outside the SQLite write lock.
+  const registering = req.path.toLowerCase().replace(/\/$/, "") === "/register";
+  let name, encoded, user;
+  if (registering) {
+    name = clean(req.body.name, 60);
+    check(password.trim().length > 0, "Password cannot be blank");
+    encoded = await hash(password);
   } else {
     const row = one("SELECT id,password FROM users WHERE email=?", email);
     const [salt, key] = (row?.password || "missing:").split(":");
@@ -172,25 +254,31 @@ api.post(["/register", "/login"], async (req, res) => {
   }
   const sid = randomBytes(32).toString("hex"),
     ttl = 604800000;
-  run(
-    "DELETE FROM sessions WHERE expires<=? OR token=?",
-    Date.now(),
-    req.token,
-  );
-  run(
-    "INSERT INTO sessions VALUES(?,?,?)",
-    digest(sid),
-    user,
-    Date.now() + ttl,
-  );
-  res
-    .cookie(cookieName, sid, {
-      httpOnly: true,
-      sameSite: "strict",
-      secure: req.secure,
-      maxAge: ttl,
-    })
-    .json(me(user));
+  const account = transaction(() => {
+    if (registering) {
+      const result = run(
+        "INSERT INTO users(name,email,password) VALUES(?,?,?) ON CONFLICT(email) DO NOTHING",
+        name,
+        email,
+        encoded,
+      );
+      check(result.changes, "Email already registered", 409);
+      user = result.lastInsertRowid;
+    }
+    run(
+      "DELETE FROM sessions WHERE expires<=? OR token=?",
+      Date.now(),
+      req.token,
+    );
+    run(
+      "INSERT INTO sessions VALUES(?,?,?)",
+      digest(sid),
+      user,
+      Date.now() + ttl,
+    );
+    return me(user);
+  });
+  res.cookie(cookieName, sid, { ...cookieOptions, maxAge: ttl }).json(account);
 });
 api.use((req, res, next) => {
   check(req.uid, "Sign in to continue", 401);
@@ -199,7 +287,7 @@ api.use((req, res, next) => {
 });
 api.post("/logout", (req, res) => {
   run("DELETE FROM sessions WHERE token=?", req.token);
-  res.clearCookie(cookieName).json({});
+  res.clearCookie(cookieName, cookieOptions).json({});
 });
 api.get("/me", (req, res) => res.json(me(req.uid)));
 api.put("/me", (req, res) => {
@@ -347,8 +435,9 @@ api.get("/lessons", (req, res) => {
   );
 });
 api.post("/lessons", (req, res) => {
-  const { teacher, skill, starts, units } = req.body;
-  check(Number.isSafeInteger(teacher) && teacher !== req.uid);
+  const { teacher, starts, units } = req.body;
+  const skill = clean(req.body.skill, 40);
+  check(Number.isSafeInteger(teacher) && teacher > 0 && teacher !== req.uid);
   check(
     Number.isInteger(starts) &&
       starts > Date.now() &&
@@ -364,7 +453,7 @@ api.post("/lessons", (req, res) => {
       one(
         "SELECT 1 FROM skills WHERE user=? AND name=? AND kind='teach'",
         teacher,
-        clean(skill, 40),
+        skill,
       ),
       "Skill unavailable",
     );
@@ -484,16 +573,24 @@ api.post("/lessons/:id/review", (req, res) => {
   res.status(201).json({});
 });
 
-api.use((req, res) => res.status(404).json({ error: "Unknown endpoint" }));
+api.use((req, res) => reject(res, 404, "Unknown endpoint"));
 api.use((error, req, res, next) => {
-  if (!error.status) console.error(error);
-  res.status(error.status || 500).json({
-    error: error.type
-      ? "Invalid request body"
-      : error.status
-        ? error.message
-        : "Server error",
-  });
+  if (res.headersSent) return next(error);
+  if (error instanceof ApiError)
+    return reject(res, error.status, error.message);
+  if (error.status === 413)
+    return reject(res, 413, "Request body exceeds 16 KB");
+  if (error.status === 415)
+    return reject(res, 415, "Unsupported request encoding");
+  if (error.status === 400)
+    return reject(res, 400, "Invalid request body or URL");
+  // SQLite extended result codes retain the primary code in the low byte.
+  if ([5, 6].includes(error.errcode & 255)) {
+    res.set("Retry-After", "1");
+    return reject(res, 503, "Database busy. Try again.");
+  }
+  console.error("API failure", req.method, error.code || error.name);
+  reject(res, 500, "Server error");
 });
 async function seed() {
   const names =
@@ -571,7 +668,7 @@ else {
     console.log("Fictional demo database", databasePath);
   }
   const server = createServer(app);
-  if (process.argv.includes("--production")) app.use(express.static("dist"));
+  if (production) app.use(express.static("dist"));
   else {
     const vite = await import("vite");
     const dev = await vite.createServer({
@@ -579,9 +676,13 @@ else {
     });
     app.use(dev.middlewares);
   }
-  server.listen(
-    Number(process.env.PORT || (demo ? 5174 : 5173)),
-    "127.0.0.1",
-    () => console.log("http://127.0.0.1:" + server.address().port),
-  );
+  server.listen(config.port, config.host, () => {
+    const { address, port } = server.address();
+    console.log(
+      "http://" +
+        (address.includes(":") ? "[" + address + "]" : address) +
+        ":" +
+        port,
+    );
+  });
 }
