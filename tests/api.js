@@ -70,10 +70,16 @@ test("SkillSwap integration", async (t) => {
       assert.equal((await c("me")).name, "Updated");
     },
   );
-  await t.test("search and reciprocal scores", async () => {
+  await t.test("search, compatibility scores and explanations", async () => {
     const result = await a("users?q=GUITAR&category=Music");
-    assert.equal(result[0].match, 100);
-    assert.equal(result.find((p) => p.id === 21).match, 50);
+    const leo = result.find((p) => p.id === 2);
+    const third = result.find((p) => p.id === 21);
+    assert.equal(leo.match, 100);
+    assert.equal(leo.matchDetails.matched, 1);
+    assert.equal(leo.matchDetails.requested, 1);
+    assert.deepEqual(leo.matchDetails.theyCanLearn.skills, ["Photography"]);
+    assert.equal(third.match, 100);
+    assert.deepEqual(third.matchDetails.youCanLearn.skills, ["Guitar"]);
     assert.equal(result[0].email, undefined);
     assert.equal((await a("users?q=Leo%20Park")).length, 1);
     assert.deepEqual(await a("users?q=%27%20OR%201=1"), []);

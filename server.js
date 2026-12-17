@@ -3,6 +3,7 @@ import express from "express";
 import { randomBytes, createHash, scrypt, timingSafeEqual } from "node:crypto";
 import { promisify } from "node:util";
 import { one, all, run, transaction, searchKey, databasePath } from "./db.js";
+import { matchProfiles } from "./matching.js";
 const app = express(),
   api = express.Router();
 const demo = process.argv.includes("--demo");
@@ -232,13 +233,6 @@ api.put("/me", (req, res) => {
   res.json(me(req.uid));
 });
 api.get("/users/:id", (req, res) => res.json(profile(id(req.params.id))));
-function coverage(wants, offers) {
-  const available = new Set(offers.map((s) => s.name.toLowerCase()));
-  return wants.length
-    ? wants.filter((s) => available.has(s.name.toLowerCase())).length /
-        wants.length
-    : 0;
-}
 api.get("/users", (req, res) => {
   const q = searchKey(clean(req.query.q ?? "", 60, 0)),
     category = clean(req.query.category ?? "", 40, 0);
@@ -256,11 +250,11 @@ api.get("/users", (req, res) => {
     category,
   ).map(({ id }) => {
     const p = profile(id);
+    const compatibility = matchProfiles(mine, p);
     return {
       ...p,
-      match: Math.round(
-        50 * (coverage(mine.learn, p.teach) + coverage(p.learn, mine.teach)),
-      ),
+      match: compatibility.score,
+      matchDetails: compatibility,
     };
   });
   res.json(people.sort((a, b) => b.match - a.match || a.id - b.id));
