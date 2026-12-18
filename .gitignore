@@ -1,6 +1,46 @@
+# Dependencies, compiled output and test artifacts
 node_modules/
 dist/
-data/
-*.log
+build/
+coverage/
+.vite/
+.cache/
+.npm-cache/
+playwright-report/
+test-results/
 
+# Local database, SQLite journal and shared-memory files
+data/
+*.db
+*.db-*
+*.sqlite
+*.sqlite-*
+*.sqlite3
+*.sqlite3-*
+
+# Private configuration and keys
+.env
+.env.*
+.envrc
+.npmrc
+*.pem
+*.key
+*.p12
+*.pfx
+
+# Local development, temporary files and submission archives
 .DS_Store
+Thumbs.db
+desktop.ini
+.idea/
+.vscode/
+tmp/
+temp/
+*.log
+*.tmp
+*.temp
+*.swp
+*.bak
+*~
+*.zip
+*.tar.gz

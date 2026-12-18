@@ -54,6 +54,6 @@ Derleme başarılı oldu. Lucide paketinden iki `"use client"` uyarısı çıkt�
 2. Profilde aynı beceriyi iki kez ekleyip kaydetmeyi deneyin. Uyarıyı ve odaklanan alanı gösterin.
 3. Bir ders isteğinde geçmiş tarih seçerek geri bildirimi gösterin.
 4. Sayfayı klavye ile açıp Tab ve Enter ile ana içeriğe geçin.
-5. `git diff` ile değişiklikleri inceleyin. Çalışma henüz commit edilmemiştir.
+5. `git show fba9469` ile ön yüz katkısının orijinal değişikliklerini inceleyin.
 
 Tarayıcı otomasyonu gerçek ekran okuyucu ile yapılan bir değerlendirmeyi kapsamaz. Sunucu tarafı iş kuralları son karar olmaya devam eder.

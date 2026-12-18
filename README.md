@@ -2,25 +2,54 @@
 
 A local university project where students teach one another, earn time credits and spend them with any partner. No external database or API keys are required.
 
+**GitHub repository** [https://github.com/novira99/SkillSwap_](https://github.com/novira99/SkillSwap_)
+
 ## Final submission
 
-Use the integrated checkout on `integration/final`. Install Node.js 24 and npm. Open a terminal in the project root and run `npm install`. Installed Google Chrome is only needed for the browser tests. See [the integration report](FINAL_INTEGRATION_REPORT.md) for current evidence and individual contributions.
+Use the submitted source archive or the integrated `integration/final` checkout. The repository default branch may differ from the local submission. Extract the ZIP first. Open the folder containing package.json and package-lock.json. Install Node.js 24 with npm. Initial installation requires access to the npm registry. Only the optional browser tests require installed Google Chrome.
 
-## Presentation shortcut
+### Windows PowerShell
 
-After installing dependencies, run `npm run demo` and open http://127.0.0.1:5174 in normal and private windows. Each run creates a separate database in a new data/demo-* folder with the fictional accounts below and an accepted half-hour Guitar lesson that ended 30 minutes before initialization. It uses a separate session cookie and the same server rules. It never resets the main database. See [DEMO.md](DEMO.md) for exact balances and steps.
+Open PowerShell in the extracted project folder. The .cmd suffix selects the Windows npm launcher without changing PowerShell execution policy.
 
-## Run locally
-
-Use Node.js 24 with npm. The node dependency also provides a project-local Node 24 binary for npm scripts. From the project root run
-
-```sh
-npm install
-npm run seed
-npm run dev
+```powershell
+node --version
+npm.cmd --version
+npm.cmd ci
+npm.cmd run demo
 ```
 
-Open http://127.0.0.1:5173 and keep the terminal open. Use the same hostname in both browsers. Set PORT to change the port. Skip seeding for a blank installation. Startup automatically creates data/skills.db and its tables. Stop the server with Ctrl+C before starting another on the same port.
+### macOS Terminal
+
+Open Terminal in the extracted project folder.
+
+```sh
+node --version
+npm --version
+npm ci
+npm run demo
+```
+
+Both platforms use the same npm scripts. Use `npm.cmd` in place of `npm` for the remaining PowerShell commands. Run `npm ci` once in a fresh checkout. It replaces the installed dependencies from the lock file. The project also supports `npm install`.
+
+### Presentation and persistent use
+
+Keep the terminal open. Visit http://127.0.0.1:5174 in normal and private windows. The demo creates a fresh database under data/demo-* and a separate session cookie for every launch. Maya and Leo have an accepted half-hour lesson that already ended. See [the walkthrough](DEMO.md). Stop the server with Ctrl+C.
+
+For persistent use, run the following commands in the same folder after installation. Skip the seed step to start with a blank database.
+
+| Task | Windows PowerShell | macOS Terminal |
+| --- | --- | --- |
+| Add fictional accounts once | `npm.cmd run seed` | `npm run seed` |
+| Start development | `npm.cmd run dev` | `npm run dev` |
+| Run API, backend and matching tests | `npm.cmd test` | `npm test` |
+| Build production files | `npm.cmd run build` | `npm run build` |
+| Run Chrome tests after building | `npm.cmd run test:ui` | `npm run test:ui` |
+| Start the production build | `npm.cmd start` | `npm start` |
+
+Development and production both default to http://127.0.0.1:5173. Run one at a time. Check http://127.0.0.1:5173/api/health for a JSON response with status ok. To select another port before starting, use `$env:PORT = "8080"` in PowerShell or `export PORT=8080` in Terminal. Use the address printed by the server. Startup creates data/skills.db automatically for persistent use.
+
+## Fictional credentials
 
 | Fictional demo account | Email | Password |
 | --- | --- | --- |
@@ -89,7 +118,7 @@ The first launch adds a revision number to existing users without replacing rows
 
 ## Production preparation
 
-Run `npm ci` from the locked checkout, then `npm run build` and `npm start`. Serve the React build and API from one origin. The default production listener is local HTTP on 127.0.0.1:5173. Test readiness with `curl -i http://127.0.0.1:5173/api/health`. Expect HTTP 200 and `{"status":"ok"}` when SQLite is readable. Set environment variables in the shell or process manager. There is no automatic .env loader.
+Run `npm ci` from the locked checkout, then `npm run build` and `npm start`. Serve the React build and API from one origin. The default production listener is local HTTP on 127.0.0.1:5173. Test readiness in the browser at http://127.0.0.1:5173/api/health. Expect HTTP 200 and `{"status":"ok"}` when SQLite is readable. Set environment variables in the shell or process manager. There is no automatic .env loader.
 
 | Variable | Production configuration |
 | --- | --- |
@@ -108,3 +137,7 @@ This is a local single-server project. HTTP binds to loopback by default. There 
 ## Verification
 
 See [FINAL_INTEGRATION_REPORT.md](FINAL_INTEGRATION_REPORT.md) for the current results. [FINAL_AUDIT.md](FINAL_AUDIT.md) records the earlier baseline and its previous matching formula. The Chrome scenario covers keyboard navigation, form validation, failed-request recovery, matching explanations, messaging, lesson transitions and review display. Test fixtures simulate elapsed time only in isolated databases.
+
+## Preparing a source-only submission
+
+From the reviewed commit run `git archive --format=zip --prefix=SkillSwap/ -o SkillSwap-submission.zip HEAD` on either platform. This includes the tracked source and lock file and omits the local Git database, installed dependencies, generated files and untracked runtime data. Do not compress the entire working folder. An archive has no commit metadata. Publishing a Git repository exposes its historical author and committer metadata separately.
