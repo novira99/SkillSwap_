@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useState, useRef } from "react";
 import { createRoot } from "react-dom/client";
 import {
   ArrowRight,
@@ -19,21 +19,31 @@ import {
 } from "lucide-react";
 import "./style.css";
 async function api(path, body, method = body ? "POST" : "GET") {
-  const response = await fetch("/api/" + path, {
-    method,
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(body),
-  });
-  const data = await response.json();
+  let response;
+  try {
+    response = await fetch("/api/" + path, {
+      method,
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+  } catch {
+    throw Error("Could not connect. Check your connection and try again.");
+  }
+  const data = await response.json().catch(() => null);
+  if (!data)
+    throw Error(
+      "The server returned an unexpected response. Please try again.",
+    );
   if (!response.ok) {
     if (response.status === 401 && path !== "login")
       window.dispatchEvent(new Event("expired"));
-    throw Error(data.error);
+    throw Error(data.error || "Something went wrong. Please try again.");
   }
   return data;
 }
 function useData(path, poll = 0) {
   const [state, set] = useState({});
+  const [attempt, retry] = useState(0);
   useEffect(() => {
     let active = true,
       busy = false;
@@ -55,9 +65,40 @@ function useData(path, poll = 0) {
       active = false;
       clearInterval(timer);
     };
-  }, [path, poll]);
+  }, [path, poll, attempt]);
   if (state.path !== path) return [null, <p role="status">Loading…</p>];
-  return [state.data, state.error && <p role="alert">{state.error}</p>];
+  return [
+    state.data,
+    state.error && (
+      <div className="feedback" role="alert">
+        <p>{state.error}</p>
+        <button
+          type="button"
+          className="soft"
+          onClick={() => retry((n) => n + 1)}
+        >
+          Try again
+        </button>
+      </div>
+    ),
+    () => retry((n) => n + 1),
+  ];
+}
+
+function useFormFeedback() {
+  const [error, setError] = useState("");
+  function invalid(form, field, message) {
+    setError(message);
+    form.elements.namedItem(field)?.focus();
+  }
+  return { error, invalid, clear: () => setError("") };
+}
+function FormError({ message }) {
+  return message ? (
+    <p className="field-error" role="alert">
+      {message}
+    </p>
+  ) : null;
 }
 function Logo() {
   return (
@@ -75,6 +116,7 @@ const links = [
   ["Profile", UserRound],
 ];
 function App() {
+  const mainRef = useRef(null);
   const [route, go] = useState(location.hash),
     [user, set] = useState(),
     [notice, show] = useState(""),
@@ -86,6 +128,9 @@ function App() {
       go(target);
       show("");
       window.scrollTo(0, 0);
+      requestAnimationFrame(() =>
+        mainRef.current?.focus({ preventScroll: true }),
+      );
     };
     const expired = () => set(null);
     window.addEventListener("hashchange", change);
@@ -144,23 +189,28 @@ function App() {
     arg,
     reload: async () => set(await api("me")),
   };
-  useEffect(() => {
-    if (!notice) return;
-    const timer = setTimeout(() => show(""), 4000);
-    return () => clearTimeout(timer);
-  }, [notice]);
-  if (user === undefined) return <main>Loading…</main>;
+  if (user === undefined) return <main role="status">Loading…</main>;
 
   const Page =
     { Discover, Messages, Exchanges, Profile, Member }[page] || Dashboard;
   return (
     <div className={!user ? "public" : ""}>
+      <a
+        className="skip-link"
+        href="#main-content"
+        onClick={(e) => {
+          e.preventDefault();
+          mainRef.current?.focus();
+        }}
+      >
+        Skip to main content
+      </a>
       <header>
         <div className="bar">
           <Logo />
           {user ? (
             <>
-              <nav>
+              <nav aria-label="Main navigation">
                 {links.map(([label, Icon]) => (
                   <a
                     key={label}
@@ -207,7 +257,7 @@ function App() {
           </button>
         </div>
       )}
-      <main>
+      <main id="main-content" ref={mainRef} tabIndex={-1}>
         {user ? (
           <Page key={user.id + route} {...props} />
         ) : page === "register" || page ? (
@@ -278,11 +328,17 @@ function Landing() {
   );
 }
 function Auth({ register, act, set, busy }) {
+  const feedback = useFormFeedback();
   return (
     <form
       className="panel auth"
+      onChange={feedback.clear}
       onSubmit={(e) => {
         e.preventDefault();
+        if (register && !e.target.elements.name.value.trim()) {
+          feedback.invalid(e.target, "name", "Enter your full name.");
+          return;
+        }
         const body = Object.fromEntries(new FormData(e.target));
         act(async () => {
           set(await api(register ? "register" : "login", body));
@@ -294,24 +350,26 @@ function Auth({ register, act, set, busy }) {
       {register && (
         <label>
           Full name
-          <input name="name" required maxLength="60" />
+          <input name="name" autoComplete="name" required maxLength="60" />
         </label>
       )}
       <label>
         Email
-        <input type="email" name="email" required />
+        <input type="email" name="email" autoComplete="email" required />
       </label>
       <label>
         Password
         <input
           type="password"
           name="password"
+          autoComplete={register ? "new-password" : "current-password"}
           placeholder="At least 8 characters"
           required
           minLength="8"
           maxLength="128"
         />
       </label>
+      <FormError message={feedback.error} />
       <button disabled={busy}>
         {register ? "Register" : "Log in"} <ArrowRight />
       </button>
@@ -381,11 +439,14 @@ function Dashboard({ user }) {
 function Profile({ user, set, act, busy }) {
   const [draft, edit] = useState(user);
   const [dirty, markDirty] = useState(false);
+  const [formError, setFormError] = useState("");
+  const formRef = useRef(null);
   const conflict = dirty && user.revision !== draft.revision;
   useEffect(() => {
     if (!dirty) edit(user);
   }, [user, dirty]);
   function update(key, value) {
+    setFormError("");
     markDirty(true);
     edit({ ...draft, [key]: value });
   }
@@ -394,8 +455,36 @@ function Profile({ user, set, act, busy }) {
       <h2>My profile</h2>
       <form
         className="panel"
+        ref={formRef}
         onSubmit={(e) => {
           e.preventDefault();
+          if (!draft.name.trim()) {
+            setFormError("Enter your full name.");
+            formRef.current.elements.name.focus();
+            return;
+          }
+          for (const kind of ["teach", "learn"]) {
+            const seen = new Set();
+            for (const [index, skill] of draft[kind].entries()) {
+              const name = skill.name
+                .trim()
+                .replace(/\s+/g, " ")
+                .toLocaleLowerCase();
+              if (!name || seen.has(name)) {
+                setFormError(
+                  !name
+                    ? "Enter a skill name."
+                    : "List each skill only once per section.",
+                );
+                formRef.current
+                  .querySelectorAll('[data-skill="' + kind + '"]')
+                  [index]?.focus();
+                return;
+              }
+              seen.add(name);
+            }
+          }
+          setFormError("");
           act(async () => {
             const { id, name, bio, teach, learn, revision } = draft;
             const saved = await api(
@@ -412,6 +501,7 @@ function Profile({ user, set, act, busy }) {
         <label>
           Full name
           <input
+            name="name"
             required
             maxLength="60"
             value={draft.name}
@@ -442,6 +532,7 @@ function Profile({ user, set, act, busy }) {
                 <div className="row" key={i}>
                   <input
                     required
+                    data-skill={k}
                     aria-label={k + " skill"}
                     placeholder="Skill"
                     maxLength="40"
@@ -506,6 +597,7 @@ function Profile({ user, set, act, busy }) {
             </button>
           </div>
         )}
+        <FormError message={formError} />
         <button disabled={busy || conflict}>Save profile</button>
       </form>
       <Reviews person={user} />
@@ -514,7 +606,12 @@ function Profile({ user, set, act, busy }) {
 }
 function Discover({ user }) {
   const [q, search] = useState(""),
-    [category, filter] = useState("");
+    [category, filter] = useState(""),
+    [query, setQuery] = useState("");
+  useEffect(() => {
+    const timer = setTimeout(() => setQuery(q.trim()), 250);
+    return () => clearTimeout(timer);
+  }, [q]);
   return (
     <>
       <h2>Discover partners</h2>
@@ -537,8 +634,21 @@ function Discover({ user }) {
             <option key={c}>{c}</option>
           ))}
         </select>
+        {(q || category) && (
+          <button
+            className="soft"
+            type="button"
+            onClick={() => {
+              search("");
+              setQuery("");
+              filter("");
+            }}
+          >
+            Clear filters
+          </button>
+        )}
       </div>
-      <People path={"users?" + new URLSearchParams({ q, category })} />
+      <People path={"users?" + new URLSearchParams({ q: query, category })} />
     </>
   );
 }
@@ -546,7 +656,12 @@ function People({ path }) {
   const [people, state] = useData(path);
   if (state) return state;
   if (!people.length)
-    return <p>No partners found. Try another skill or category.</p>;
+    return (
+      <div className="feedback">
+        <p>No partners found. Try another skill or category.</p>
+        {path === "users" && <a href="#Discover">Explore partners →</a>}
+      </div>
+    );
   return (
     <div className="cards">
       {people.slice(0, path === "users" ? 3 : undefined).map((p) => (
@@ -611,7 +726,11 @@ function Messages({ arg, ...props }) {
                 {t.name}
               </a>
             ))}
-          {!threads?.length && <a href="#Discover">Find a partner →</a>}
+          {threads && !threads.length && (
+            <p>
+              No conversations yet. <a href="#Discover">Find a partner →</a>
+            </p>
+          )}
         </article>
         {arg ? (
           <Chat peer={arg} {...props} />
@@ -623,18 +742,31 @@ function Messages({ arg, ...props }) {
   );
 }
 function Chat({ peer, user, act, busy }) {
-  const [version, bump] = useState(0),
-    [body, type] = useState("");
-  const [thread, state] = useData("messages/" + peer + "?v=" + version, 2000);
+  const [body, type] = useState("");
+  const [thread, state, refresh] = useData("messages/" + peer, 2000);
   const box = React.useRef();
+  const follow = useRef(true);
+  const feedback = useFormFeedback();
   useEffect(() => {
-    if (box.current) box.current.scrollTop = box.current.scrollHeight;
+    if (box.current && follow.current)
+      box.current.scrollTop = box.current.scrollHeight;
   }, [thread?.items.length]);
   if (state) return state;
   return (
     <article>
       <a href={"#Member/" + peer}>{thread.name} · View profile →</a>
-      <div ref={box} role="log" aria-label="Conversation" className="chat">
+      <div
+        ref={box}
+        role="log"
+        aria-label="Conversation"
+        className="chat"
+        tabIndex={0}
+        onScroll={(e) => {
+          const el = e.currentTarget;
+          follow.current =
+            el.scrollHeight - el.scrollTop - el.clientHeight < 48;
+        }}
+      >
         {!thread.items.length && <p>Start your conversation here.</p>}
         {thread.items.map((m) => (
           <div
@@ -652,37 +784,74 @@ function Chat({ peer, user, act, busy }) {
         className="row"
         onSubmit={(e) => {
           e.preventDefault();
+          if (!body.trim()) {
+            feedback.invalid(
+              e.target,
+              "body",
+              "Write a message before sending.",
+            );
+            return;
+          }
           act(async () => {
-            await api("messages/" + peer, { body });
+            await api("messages/" + peer, { body: body.trim() });
             type("");
-            bump(version + 1);
+            feedback.clear();
+            follow.current = true;
+            refresh();
           }, "Message sent");
         }}
       >
         <input
+          name="body"
           required
           maxLength="1500"
           disabled={busy}
           aria-label="Write a message"
           placeholder="Write a message"
           value={body}
-          onChange={(e) => type(e.target.value)}
+          onChange={(e) => {
+            type(e.target.value);
+            feedback.clear();
+          }}
         />
         <button aria-label="Send" disabled={busy}>
           <Send />
         </button>
       </form>
+      <FormError message={feedback.error} />
     </article>
   );
 }
 function Request({ person, user, act, busy, reload }) {
+  const feedback = useFormFeedback();
+  const available = (user.units - user.held) / 2;
   if (!person.teach.length) return <p>No teaching skills listed.</p>;
   return (
     <form
       className="panel"
+      onChange={feedback.clear}
       onSubmit={(e) => {
         e.preventDefault();
         const fields = Object.fromEntries(new FormData(e.target));
+        if (
+          !Number.isFinite(Date.parse(fields.starts)) ||
+          Date.parse(fields.starts) <= Date.now()
+        ) {
+          feedback.invalid(
+            e.target,
+            "starts",
+            "Choose a future date and time.",
+          );
+          return;
+        }
+        if (Number(fields.units) / 2 > available) {
+          feedback.invalid(
+            e.target,
+            "units",
+            "Choose a duration within your available credits.",
+          );
+          return;
+        }
         act(async () => {
           await api("lessons", {
             teacher: person.id,
@@ -719,16 +888,18 @@ function Request({ person, user, act, busy, reload }) {
         </select>
       </label>
       <p aria-live="polite">
-        {(user.units - user.held) / 2} credits available. Requests reserve
-        credits until closed.
+        {available} credits available. Requests reserve credits until closed.
       </p>
-      <button disabled={busy}>Send request</button>
+      <FormError message={feedback.error} />
+      <button disabled={busy || available < 0.5}>Send request</button>
+      {available < 0.5 && (
+        <p>There are no credits available for a new request.</p>
+      )}
     </form>
   );
 }
 function Exchanges(props) {
-  const [version, bump] = useState(0);
-  const [lessons, state] = useData("lessons?v=" + version, 4000);
+  const [lessons, state, refresh] = useData("lessons", 4000);
   const { user, act, busy, reload } = props;
   return (
     <>
@@ -750,7 +921,7 @@ function Exchanges(props) {
                   async () => {
                     await api("lessons/" + l.id + "/" + action, body);
                     await reload();
-                    bump(version + 1);
+                    refresh();
                   },
                   action === "review" ? "Review posted" : "Lesson updated",
                 );

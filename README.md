@@ -2,6 +2,10 @@
 
 A local university project where students teach one another, earn time credits and spend them with any partner. No external database or API keys are required.
 
+## Final submission
+
+Use the integrated checkout on `integration/final`. Install Node.js 24 and npm. Open a terminal in the project root and run `npm install`. Installed Google Chrome is only needed for the browser tests. See [the integration report](FINAL_INTEGRATION_REPORT.md) for current evidence and individual contributions.
+
 ## Presentation shortcut
 
 After installing dependencies, run `npm run demo` and open http://127.0.0.1:5174 in normal and private windows. Each run creates a separate database in a new data/demo-* folder with the fictional accounts below and an accepted half-hour Guitar lesson that ended 30 minutes before initialization. It uses a separate session cookie and the same server rules. It never resets the main database. See [DEMO.md](DEMO.md) for exact balances and steps.
@@ -25,6 +29,10 @@ Open http://127.0.0.1:5173 and keep the terminal open. Use the same hostname in 
 
 Seed before registering your own users. Repeating the seed skips existing emails and preserves edits, balances and history. Other fictional accounts have random passwords. Keep these public credentials on a local demo installation only.
 
+## Using SkillSwap
+
+Register or sign in. In Profile add categorized skills you teach and skills you want to learn. In Discover search for a name or skill, filter by teaching category and inspect the explanations on each card. Open a profile to message the partner and request a future lesson. Use Exchanges to accept, decline or cancel, then confirm completed lessons and leave a 1–5 star review with feedback. The Dashboard shows available and reserved credits.
+
 ## Build and verify
 
 ```sh
@@ -34,7 +42,7 @@ npm run test:ui
 npm start
 ```
 
-The UI test requires installed Google Chrome and the production build. It uses Playwright Core, launches headless Chrome with two isolated contexts and needs no browser download. On macOS or Linux use `TEST_DEV=1 npm run test:ui` for development middleware. Both test suites start temporary loopback servers on free ports, create separate databases under data/ and clean up afterward. npm start serves dist and the same REST API.
+The UI test requires installed Google Chrome and the production build. It uses Playwright Core, launches headless Chrome with two isolated contexts and needs no browser download. On macOS or Linux use `TEST_DEV=1 npm run test:ui` for development middleware. npm test runs tests/api.js, tests/backend.js and tests/matching.js. Use npm run test:backend for the backend subset. The API and browser suites use temporary loopback servers and disposable databases under data/. npm start serves dist and the same REST API.
 
 ## Architecture and storage
 
@@ -46,10 +54,11 @@ Passwords use asynchronous scrypt with a random 16-byte salt and timing-safe com
 
 ## REST reference
 
-Prefix paths with /api. Send JSON objects for writes, including {} for actions. Except register and login, all endpoints require the session cookie. Success returns JSON with 200 or 201. Errors return an error string and 400 for malformed input, 401 for failed authentication, 403 for forbidden actions, 404 for inaccessible or missing resources, 409 for conflicts or 429 for throttling.
+Prefix paths with /api. Send JSON objects for writes, including {} for actions. Health, register and login are public. Other data endpoints require the session cookie. Success returns JSON with 200 or 201. Errors include error and code fields. Status codes include 400 for malformed input, 401 for failed authentication, 403 for forbidden actions, 404 for inaccessible or missing resources, 409 for conflicts, 413 for oversized bodies, 415 for unsupported media, 429 for throttling, 500 for internal failures and 503 for temporary unavailability.
 
 | Method and path | Input or result |
 | --- | --- |
+| GET /health | Database read check with 200 or 503 |
 | POST /register | name, email, password (8–128 characters), signs in |
 | POST /login, POST /logout | email and password to log in, empty object to log out |
 | GET /me | Profile, revision, email, units, held units, category options |
@@ -66,7 +75,9 @@ Prefix paths with /api. Send JSON objects for writes, including {} for actions. 
 
 ## Matching and accounting
 
-Search compares normalized substrings of names and either skill list. A deterministic SQLite function uses Unicode NFKD normalization, lowercase, combining mark removal and dotless ı → i for both query and data. For example, ISIK finds Işık and baglama finds Bağlama. Display spelling stays intact. This broadens discovery and can conflate distinct names. Matching still uses the original case-insensitive skill names. Category independently filters what a partner teaches. For each direction divide the number of wanted skills offered by the other person by total wanted skills. Empty lists contribute zero. Skill names are trimmed, whitespace collapsed and compared case-insensitively. Round 50 times the sum of both fractions. A partner covering half your goals while you cover all of theirs scores 75%. Categories do not change this score.
+Search compares normalized substrings of names and either skill list. A deterministic SQLite function uses Unicode NFKD normalization, lowercase, combining mark removal and dotless ı → i for both query and data. For example, ISIK finds Işık and baglama finds Bağlama. Display spelling stays intact. This broadens discovery and can conflate distinct names. Category independently filters what a partner teaches.
+
+Matching uses complete normalized names with collapsed whitespace. Java does not match JavaScript. The percentage is the rounded fraction of the signed-in member’s learning goals the candidate can teach, multiplied by 100. One of two goals yields 50%. No goals yields 0%. Reverse matches appear separately on the card without changing the score. GET /api/users returns match and matchDetails, including youCanLearn and theyCanLearn. See [MATCHING.md](MATCHING.md).
 
 Each member starts with four half-hour units (2 credits). A request reserves its cost by counting pending and accepted units against availability. One hour costs one credit. Teachers accept or reject pending requests. Learners may cancel pending requests and either party may cancel an accepted lesson before either confirms. Rejection or cancellation releases the reservation. An unanswered request expires at the scheduled start. Completion opens at the scheduled end (start plus duration). Both parties must attest within seven days of the end. After the first confirmation, manual cancellation is disabled. At the deadline an incomplete exchange becomes cancelled, releasing the reservation without payment or review eligibility. The server evaluates expiry on account and lesson access, including before settlement. No background worker is needed. The second confirmation inserts a unique transfer, conditionally debits the learner, credits the teacher and closes the lesson in one BEGIN IMMEDIATE transaction. Any failure rolls back. The same write lock serializes reservation checks. Only completed participants can each review once.
 
@@ -76,10 +87,24 @@ The account refreshes on navigation, focus, after mutations and approximately ev
 
 The first launch adds a revision number to existing users without replacing rows. Save the revision from GET /api/me with PUT /api/me. The server returns 409 for a missing or outdated revision. An open edited draft stays visible on conflict. Copy edits you need before choosing **Discard draft and reload**, then reapply them to the latest profile.
 
+## Production preparation
+
+Run `npm ci` from the locked checkout, then `npm run build` and `npm start`. Serve the React build and API from one origin. The default production listener is local HTTP on 127.0.0.1:5173. Test readiness with `curl -i http://127.0.0.1:5173/api/health`. Expect HTTP 200 and `{"status":"ok"}` when SQLite is readable. Set environment variables in the shell or process manager. There is no automatic .env loader.
+
+| Variable | Production configuration |
+| --- | --- |
+| HOST, PORT | Bind to 127.0.0.1 behind a local proxy. Use an external bind only on a private network with access restricted to the proxy. Set PORT to the internal listener port. |
+| ALLOWED_ORIGINS | Comma-separated exact public origins, e.g. https://skills.example.test without trailing slash. No wildcards. External binding requires an explicit HTTPS list. |
+| SECURE_COOKIES | Set true for HTTPS. The server rejects insecure external setups. Keep local HTTP defaults for local testing. |
+| TRUSTED_PROXY_IP | Optional single trusted proxy IP for client IP handling. Keep unset unless the immediate proxy is trusted. |
+| SKILLSWAP_DB | Writable persistent file, e.g. /var/lib/skillswap/skills.db outside the checkout. Local default is data/skills.db. |
+
+Terminate TLS at the proxy, preserve the public Host header and replace untrusted forwarding headers. The Node listener uses HTTP. Do not expose it directly or seed public demo credentials in a real environment. Keep one application instance with local filesystem locking. Mount the entire persistent directory for SQLite, WAL and SHM files. Back up with SQLite’s online backup mechanism or stop the application and copy a consistent database. Verify restoration separately before hosting. See [BACKEND.md](BACKEND.md) for operational details.
+
 ## Scope and limitations
 
-This is a local single-server project. HTTP binds to loopback. There is no verified email ownership, recovery flow, moderation or human dispute arbitration. The clock enforces timing. Attendance still depends on both participants. Expiry can leave a teacher unpaid if the partner never confirms. Inactive records are reconciled on access. Sessions expire after seven days. Lists are unpaginated and SQLite operations are synchronous. A process-local authentication limit is shared by localhost clients. No public hosting or load tests were performed.
+This is a local single-server project. HTTP binds to loopback by default. There is no verified email ownership, recovery flow, moderation or human dispute arbitration. The clock enforces timing. Attendance still depends on both participants. Expiry can leave a teacher unpaid if the partner never confirms. Inactive records are reconciled on access. Sessions expire after seven days. Lists are unpaginated and SQLite operations are synchronous. A process-local authentication limit is shared by localhost clients. No public hosting or load tests were performed.
 
 ## Verification
 
-The final run passed 17 Node tests (one parent and 16 subtests), with zero failures. Production and development Chrome each passed one workflow with 35 width checks. The production build succeeded with two non-blocking Lucide warnings. A clean npm ci installation was verified in an isolated copy. See [FINAL_AUDIT.md](FINAL_AUDIT.md) for results and coverage limits. The integration suite covers schema upgrade, authentication controls, profile conflicts, search, messaging, reservations, elapsed time, abandoned confirmations, atomic settlement and reviews. The Chrome suite uses separate accounts and tabs, tests remote updates and checks widths and basic accessibility. Only isolated test databases have lesson timestamps adjusted to simulate elapsed time. The server has no early-completion override.
+See [FINAL_INTEGRATION_REPORT.md](FINAL_INTEGRATION_REPORT.md) for the current results. [FINAL_AUDIT.md](FINAL_AUDIT.md) records the earlier baseline and its previous matching formula. The Chrome scenario covers keyboard navigation, form validation, failed-request recovery, matching explanations, messaging, lesson transitions and review display. Test fixtures simulate elapsed time only in isolated databases.
