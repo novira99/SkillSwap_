@@ -6,7 +6,7 @@
     "demo": "node server.js --demo",
     "dev": "node server.js",
     "build": "vite build",
-    "test": "node --test tests/api.js tests/backend.js",
+    "test": "node --test tests/api.js tests/backend.js tests/matching.js",
     "test:backend": "node --test tests/backend.js",
     "test:ui": "node tests/ui.js",
     "seed": "node server.js --seed",

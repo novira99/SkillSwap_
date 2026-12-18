@@ -555,6 +555,17 @@ function People({ path }) {
             <h3>{p.name}</h3>
             <span className="tag">{p.match}% match</span>
           </div>
+          <p>
+            {p.matchDetails.matched} of {p.matchDetails.requested} listed learning
+            goals match.
+            {p.matchDetails.youCanLearn.skills.length > 0 && (
+              <> You can learn: {p.matchDetails.youCanLearn.skills.join(", ")}.</>
+            )}
+            {p.matchDetails.theyCanLearn.skills.length > 0 && (
+              <> They can learn from you: {p.matchDetails.theyCanLearn.skills.join(", ")}.</>
+            )}
+            {p.matchDetails.requested === 0 && " No learning goals listed."}
+          </p>
           <p>{p.bio}</p>
           <Skills person={p} />
           <a href={"#Member/" + p.id}>View profile →</a>
