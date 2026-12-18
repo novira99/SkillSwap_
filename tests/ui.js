@@ -72,17 +72,46 @@ try {
   await inspectPage(a);
   await a.keyboard.press("Tab");
   assert.equal(await a.evaluate(() => document.activeElement.tagName), "A");
+  assert.equal(
+    await a.evaluate(() => document.activeElement.textContent),
+    "Skip to main content",
+  );
+  await a.keyboard.press("Enter");
+  assert.equal(
+    await a.evaluate(() => document.activeElement.id),
+    "main-content",
+  );
   await login(a, "maya");
   await login(b, "leo");
   await a.reload();
   await visible(a, "Hello, Maya");
   await inspectPage(a);
+  const usersRoute = /\/api\/users\?/;
+  await a.route(
+    usersRoute,
+    (route) =>
+      route.fulfill({
+        status: 503,
+        contentType: "application/json",
+        body: JSON.stringify({ error: "Temporarily unavailable" }),
+      }),
+    { times: 1 },
+  );
   await click(a, "Discover");
+  await visible(a, "Temporarily unavailable");
+  await click(a, "Try again");
   await a.getByPlaceholder("Search by skill or name").fill("Leo Park");
   await a.getByLabel("Teaching category").selectOption("Music");
   await visible(a, "100% match");
   await inspectPage(a);
-  await click(a, "View profile →");
+  await click(a, "Clear filters");
+  assert.equal(
+    await a.getByPlaceholder("Search by skill or name").inputValue(),
+    "",
+  );
+  await a.getByPlaceholder("Search by skill or name").fill("Leo Park");
+  await visible(a, "100% match");
+  await a.locator('a[href="#Member/2"]').click();
   await click(a, "Message");
   await b.goto(url + "/#Messages/1");
   await visible(b, "Start your conversation");
@@ -103,6 +132,15 @@ try {
     .slice(0, 16);
   async function request() {
     await a.goto(url + "/#Member/2");
+    const past = new Date(Date.now() - 86400000);
+    const pastLocal = new Date(
+      past.getTime() - past.getTimezoneOffset() * 60000,
+    )
+      .toISOString()
+      .slice(0, 16);
+    await a.locator("[name=starts]").fill(pastLocal);
+    await click(a, "Send request");
+    await visible(a, "Choose a future date and time.");
     await a.locator("[name=starts]").fill(date);
     await click(a, "Send request");
     await visible(a, "PENDING");
@@ -186,6 +224,10 @@ try {
     await a.getByLabel("About me").inputValue(),
     "Changed elsewhere",
   );
+  await a.getByLabel("Full name").fill("   ");
+  await click(a, "Save profile");
+  await visible(a, "Enter your full name.");
+  assert.equal(await a.evaluate(() => document.activeElement.name), "name");
   console.log(layouts, "width checks passed, labels and landmarks checked");
   assert.deepEqual(errors, []);
   console.log("Browser workflow passed at 1280 and 375 pixels");

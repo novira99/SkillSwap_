@@ -430,3 +430,104 @@ textarea {
   top: auto;
   bottom: 12px;
 }
+
+/* Keep keyboard focus visible on both light and dark surfaces. */
+:focus-visible {
+  outline: 3px solid #1675c4;
+  outline-offset: 3px;
+}
+.public :focus-visible,
+.banner :focus-visible {
+  outline-color: #ffe18b;
+}
+.skip-link {
+  position: fixed;
+  top: 8px;
+  left: 8px;
+  z-index: 20;
+  padding: 10px 16px;
+  border-radius: 10px;
+  background: white;
+  color: #073b30;
+  transform: translateY(-150%);
+}
+.skip-link:focus {
+  transform: translateY(0);
+}
+.feedback {
+  padding: 16px;
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  background: white;
+}
+.feedback button {
+  margin-top: 8px;
+}
+.field-error {
+  color: #a12c2c;
+  font-weight: 600;
+}
+.row > input,
+.row > select {
+  flex: 1 1 0;
+  width: auto;
+}
+.split > *,
+.banner > * {
+  min-width: 0;
+}
+.chat {
+  min-height: 160px;
+  max-height: 480px;
+  overscroll-behavior: contain;
+}
+.toast {
+  overflow-wrap: anywhere;
+}
+@media (max-width: 720px) {
+  main {
+    padding-top: 24px;
+  }
+  h1 {
+    font-size: clamp(40px, 11vw, 65px);
+  }
+  nav {
+    display: grid;
+    grid-template-columns: repeat(5, minmax(0, 1fr));
+    gap: 2px;
+  }
+  nav a {
+    justify-content: center;
+    min-height: 48px;
+    border-radius: 9px;
+  }
+  .panel .row {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+  }
+  .panel .row input {
+    grid-column: 1 / -1;
+  }
+  .panel .row select {
+    width: 100%;
+  }
+  .panel .row button {
+    min-width: 44px;
+    min-height: 44px;
+  }
+  .filters > input,
+  .filters > select {
+    flex: auto;
+    width: 100%;
+  }
+  .split {
+    gap: 16px;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    scroll-behavior: auto !important;
+  }
+}
